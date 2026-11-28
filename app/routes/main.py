@@ -648,6 +648,8 @@ def save_scan_summary():
                 if count > 0
             ]
         )
+        db.session.add(summary_record)
+        db.session.flush()
 
         for summary in summaries:
             path_value = summary.get('path')
@@ -711,14 +713,15 @@ def save_scan_summary():
                 year=year_value,
                 month_number=month_value,
                 month_text=month_label,
-                total_size=folder_size
+                total_size=folder_size,
+                photos_scan_summary=summary_record.id
             )
             records_to_persist.append(record)
 
         if not records_to_persist:
+            db.session.rollback()
             return jsonify({'error': 'No se encontraron carpetas con archivos para guardar.'}), 400
 
-        db.session.add(summary_record)
         db.session.add_all(records_to_persist)
         db.session.commit()
 

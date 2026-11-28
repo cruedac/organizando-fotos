@@ -30,6 +30,21 @@
         <h1>Análisis de Archivos Multimedia</h1>
     </div>
 
+    <div class="mb-4">
+        <span class="form-label d-block">Modo de visualización</span>
+        <div class="btn-group" role="group" aria-label="Modo de visualización de resúmenes">
+            <button type="button" class="btn btn-outline-primary" id="modeList" aria-pressed="false">
+                Modo lista
+            </button>
+            <button type="button" class="btn btn-outline-primary active" id="modeExpanded" aria-pressed="true">
+                Modo ampliado
+            </button>
+            <button type="button" class="btn btn-outline-primary" id="modeAdvanced" aria-pressed="false">
+                Modo avanzado
+            </button>
+        </div>
+    </div>
+
     <div class="row" id="summariesContainer">
         {% for summary in summaries %}
         <div class="col-md-6 mb-4">
@@ -117,6 +132,9 @@
                     </div>
                 </div>
                 <div class="card-footer">
+                    <a href="{{ url_for('photos.scan_summary_detail', id=summary.id) }}" class="btn btn-sm btn-outline-info">
+                        <i class="bi bi-info-circle"></i> Detalle
+                    </a>
                     <a href="{{ url_for('photos.edit_scan_summary', id=summary.id) }}" class="btn btn-sm btn-outline-primary">
                         <i class="bi bi-edit"></i> Editar
                     </a>
@@ -127,6 +145,51 @@
             </div>
         </div>
         {% endfor %}
+    </div>
+
+    <div class="table-responsive" id="listSummaries" style="display: none;">
+        <table class="table table-sm table-striped align-middle">
+            <thead>
+                <tr>
+                    <th scope="col">Ruta</th>
+                    <th scope="col">Número de imágenes</th>
+                    <th scope="col">Tamaño</th>
+                    <th scope="col">Fecha de escaneo</th>
+                    <th scope="col">Detalle</th>
+                    <th scope="col" class="summary-actions-column d-none">Acciones</th>
+                </tr>
+            </thead>
+            <tbody>
+                {% for summary in summaries %}
+                <tr>
+                    <td class="text-break">{{ summary.path or summary.directory or 'Sin directorio' }}</td>
+                    <td>{{ summary.num_images or 0 }}</td>
+                    <td>{{ summary.total_size_formatted }}</td>
+                    <td>
+                        {% if summary.scan_date %}
+                            {{ summary.scan_date.strftime('%Y-%m-%d %H:%M') }}
+                        {% else %}
+                            Sin fecha
+                        {% endif %}
+                    </td>
+                    <td>
+                        <a href="{{ url_for('photos.scan_summary_detail', id=summary.id) }}" class="btn btn-sm btn-outline-info">
+                            Detalle
+                        </a>
+                    </td>
+                    <td class="summary-actions-column text-nowrap d-none">
+                        <button type="button" class="btn btn-sm btn-outline-secondary me-1 mb-1" title="Actualizar">Actualizar</button>
+                        <button type="button" class="btn btn-sm btn-outline-secondary me-1 mb-1" title="Eliminar">Eliminar</button>
+                        <button type="button" class="btn btn-sm btn-outline-secondary me-1 mb-1" title="Comparar">Comparar</button>
+                    </td>
+                </tr>
+                {% else %}
+                <tr>
+                    <td colspan="5" class="text-muted">No hay resúmenes guardados.</td>
+                </tr>
+                {% endfor %}
+            </tbody>
+        </table>
     </div>
 </div>
 
@@ -186,6 +249,31 @@
 {% block scripts %}
 <script>
 document.addEventListener('DOMContentLoaded', function() {
+    const modeButtons = {
+        list: document.getElementById('modeList'),
+        expanded: document.getElementById('modeExpanded'),
+        advanced: document.getElementById('modeAdvanced')
+    };
+    const expandedSummaries = document.getElementById('summariesContainer');
+    const listSummaries = document.getElementById('listSummaries');
+    const actionColumns = document.querySelectorAll('.summary-actions-column');
+
+    Object.entries(modeButtons).forEach(([mode, button]) => {
+        button.addEventListener('click', function() {
+            Object.entries(modeButtons).forEach(([buttonMode, modeButton]) => {
+                const isSelected = buttonMode === mode;
+                modeButton.classList.toggle('active', isSelected);
+                modeButton.setAttribute('aria-pressed', String(isSelected));
+            });
+
+            expandedSummaries.style.display = mode === 'expanded' ? '' : 'none';
+            listSummaries.style.display = mode === 'expanded' ? 'none' : 'block';
+            actionColumns.forEach(column => {
+                column.classList.toggle('d-none', mode !== 'advanced');
+            });
+        });
+    });
+
     // Eliminar escaneo
     document.querySelectorAll('.delete-btn').forEach(btn => {
         btn.addEventListener('click', async function() {

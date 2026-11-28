@@ -118,11 +118,59 @@ def ensure_photos_scan_table(app):
             statements.append('ALTER TABLE photos_scan ADD COLUMN month_text VARCHAR(50)')
         if 'total_size' not in column_names:
             statements.append('ALTER TABLE photos_scan ADD COLUMN total_size BIGINT DEFAULT 0')
+        if 'photos_scan_summary' not in column_names:
+            statements.append(
+                'ALTER TABLE photos_scan ADD COLUMN photos_scan_summary '
+                'INTEGER REFERENCES photos_scan_summary(id)'
+            )
 
-        if statements:
-            with db.engine.begin() as connection:
-                for stmt in statements:
-                    connection.execute(text(stmt))
+        with db.engine.begin() as connection:
+            for stmt in statements:
+                connection.execute(text(stmt))
+            connection.execute(text(
+                'CREATE INDEX IF NOT EXISTS ix_photos_scan_photos_scan_summary '
+                'ON photos_scan (photos_scan_summary)'
+            ))
+
+            unlinked_scans = connection.execute(text(
+                'SELECT id, path, last_scan FROM photos_scan '
+                'WHERE photos_scan_summary IS NULL'
+            )).fetchall()
+            summaries_by_date = {}
+            for summary_id, summary_path, scan_date in connection.execute(text(
+                'SELECT id, path, scan_date FROM photos_scan_summary '
+                'WHERE scan_date IS NOT NULL'
+            )).fetchall():
+                if not summary_path:
+                    continue
+                normalized_root = summary_path.replace('/', '\\').rstrip('\\').casefold()
+                summaries_by_date.setdefault(str(scan_date), []).append(
+                    (summary_id, normalized_root)
+                )
+
+            links = []
+            for scan_id, scan_path, last_scan in unlinked_scans:
+                if not scan_path or not last_scan:
+                    continue
+                normalized_scan_path = scan_path.replace('/', '\\').rstrip('\\').casefold()
+                candidates = [
+                    (len(root_path), summary_id)
+                    for summary_id, root_path in summaries_by_date.get(str(last_scan), [])
+                    if normalized_scan_path == root_path
+                    or normalized_scan_path.startswith(root_path + '\\')
+                ]
+                if candidates:
+                    links.append({
+                        'scan_id': scan_id,
+                        'summary_id': max(candidates)[1]
+                    })
+
+            if links:
+                connection.execute(text(
+                    'UPDATE photos_scan '
+                    'SET photos_scan_summary = :summary_id '
+                    'WHERE id = :scan_id AND photos_scan_summary IS NULL'
+                ), links)
 
 
 def ensure_photos_scan_summary_table(app):
@@ -238,6 +286,11 @@ class PhotoScan(db.Model):
     month_number = db.Column(db.Integer)
     month_text = db.Column(db.String(50))
     total_size = db.Column(db.BigInteger, nullable=False, default=0)
+    photos_scan_summary = db.Column(
+        db.Integer,
+        db.ForeignKey('photos_scan_summary.id'),
+        index=True
+    )
 
     def __repr__(self):
         return f'<PhotoScan {self.path} ({self.last_scan:%Y-%m-%d %H:%M:%S})>'

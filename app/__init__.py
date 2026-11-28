@@ -65,8 +65,8 @@ def create_app(config_class=Config):
         ensure_photos_scan_summary_table,
     )
     ensure_table_field_description_column(app)
-    ensure_photos_scan_table(app)
     ensure_photos_scan_summary_table(app)
+    ensure_photos_scan_table(app)
         
     # Inicializar extensiones de archivo
     from .models.database import FileType, init_existing_tables

@@ -1,6 +1,7 @@
-from flask import Blueprint, render_template, request, jsonify, current_app, redirect, url_for, Response
-from app.models.database import PhotoScanSummary, FileType
+from flask import Blueprint, render_template, request, jsonify, current_app, redirect, url_for, Response, abort
+from app.models.database import PhotoScan, PhotoScanSummary, FileType
 from app.services.file_scanner import scan_for_media_recursive
+from app.services.media_metadata import format_size
 from app import db
 from datetime import datetime
 from pathlib import Path
@@ -175,6 +176,35 @@ def scan_summary():
     """Lista de resúmenes de escaneo"""
     summaries = PhotoScanSummary.query.order_by(PhotoScanSummary.scan_date.desc()).all()
     return render_template('photos/scan_summary.html', summaries=summaries)
+
+@bp.route('/scan-summary/<int:id>/detail')
+def scan_summary_detail(id):
+    """Muestra los detalles vinculados al resumen del escaneo."""
+    summary = PhotoScanSummary.query.get_or_404(id)
+    scans = PhotoScan.query.filter_by(
+        photos_scan_summary=summary.id
+    ).order_by(PhotoScan.path.asc()).all()
+    root_path = summary.path.replace('/', '\\').rstrip('\\').casefold()
+    root_prefix = root_path + '\\'
+    scan_details = []
+    for scan in scans:
+        scan_path = scan.path.replace('/', '\\').rstrip('\\').casefold()
+        if scan_path == root_path:
+            depth = 0
+        elif scan_path.startswith(root_prefix):
+            depth = scan_path[len(root_prefix):].count('\\') + 1
+        else:
+            depth = 0
+        scan_details.append((scan, format_size(scan.total_size or 0), depth))
+
+    if not scan_details:
+        abort(404)
+
+    return render_template(
+        'photos/scan_detail.html',
+        summary=summary,
+        scan_details=scan_details
+    )
 
 @bp.route('/scan-summary/<int:id>/edit', methods=['GET', 'POST'])
 def edit_scan_summary(id):

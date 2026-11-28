@@ -708,8 +708,8 @@ def _refresh_post_import(app):
     """Sincroniza metadatos y limpia caches tras la importacion."""
     try:
         init_existing_tables(app)
-        ensure_photos_scan_table(app)
         ensure_photos_scan_summary_table(app)
+        ensure_photos_scan_table(app)
     except Exception as exc:  # pylint: disable=broad-except
         app.logger.warning('No se pudieron sincronizar todas las tablas tras la importacion: %s', exc)
 
