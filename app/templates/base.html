@@ -31,6 +31,8 @@
                             Fotos
                         </a>
                         <ul class="dropdown-menu" aria-labelledby="photosDropdown">
+                            <li><a class="dropdown-item" href="{{ url_for('photos.hub') }}">Centro de Fotos</a></li>
+                            <li><a class="dropdown-item" href="{{ url_for('main.photos') }}">Analizar contenido</a></li>
                             <li><a class="dropdown-item" href="{{ url_for('photos.scanner') }}">Scanner de Archivos Multimedia</a></li>
                             <li><a class="dropdown-item" href="{{ url_for('photos.scan_summary') }}">Resumen de Archivos Multimedia</a></li>
                         </ul>

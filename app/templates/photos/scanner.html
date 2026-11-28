@@ -97,7 +97,7 @@
                         </div>
                         <div class="d-flex gap-2">
                             <button type="button" class="btn btn-primary" id="saveResultsBtn">
-                                <i class="bi bi-save"></i> Guardar Resumen
+                                <i class="bi bi-save"></i> Guardar Detalle del Escaneo
                             </button>
                             <a href="{{ url_for('photos.scan_summary') }}" class="btn btn-outline-primary">
                                 <i class="bi bi-list"></i> Ver Resúmenes Guardados
@@ -204,7 +204,7 @@ document.addEventListener('DOMContentLoaded', function() {
         }, 1000);
 
         try {
-            const response = await fetch('/photos/api/scan-folder', {
+            const response = await fetch('/scan', {
                 method: 'POST',
                 headers: {'Content-Type': 'application/json'},
                 body: JSON.stringify({
@@ -284,10 +284,19 @@ document.addEventListener('DOMContentLoaded', function() {
             saveBtn.disabled = true;
             saveBtn.innerHTML = '<i class="bi bi-hourglass-split"></i> Guardando...';
             
-            const response = await fetch('/photos/api/save-scan-summary', {
+            const response = await fetch('/scan/save', {
                 method: 'POST',
                 headers: {'Content-Type': 'application/json'},
-                body: JSON.stringify(lastScanResults)
+                body: JSON.stringify({
+                    folder_path: lastScanResults.folder_path,
+                    scan_subdirs: lastScanResults.scan_subdirs,
+                    totals: lastScanResults.totals,
+                    by_extension: lastScanResults.by_extension,
+                    summary: lastScanResults.summary,
+                    directories: lastScanResults.directory_summaries,
+                    directories_count: lastScanResults.directories_count,
+                    total_size: lastScanResults.total_size
+                })
             });
 
             if (!response.ok) {
@@ -299,7 +308,7 @@ document.addEventListener('DOMContentLoaded', function() {
             
             saveStatus.className = 'alert alert-success';
             saveStatus.style.display = 'block';
-            saveStatusText.textContent = '¡Resumen guardado correctamente! ID: ' + data.summary_id;
+            saveStatusText.textContent = `Se guardaron ${data.stored} carpetas con detalle y el resumen general.`;
             
             saveBtn.innerHTML = '<i class="bi bi-check-circle"></i> Guardado';
             saveBtn.className = 'btn btn-success';
@@ -311,7 +320,7 @@ document.addEventListener('DOMContentLoaded', function() {
             saveStatusText.textContent = 'Error al guardar: ' + error.message;
             
             saveBtn.disabled = false;
-            saveBtn.innerHTML = '<i class="bi bi-save"></i> Guardar Resumen';
+            saveBtn.innerHTML = '<i class="bi bi-save"></i> Guardar Detalle del Escaneo';
         }
     });
 

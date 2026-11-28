@@ -261,7 +261,7 @@ class PhotoScanSummary(db.Model):
     created_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow)
     
     # Columnas adicionales agregadas por migración
-    directory = db.Column(db.String(500))
+    directory = db.Column(db.String(500), nullable=False)
     scan_date = db.Column(db.DateTime, default=datetime.utcnow)
     total_files = db.Column(db.Integer, default=0)
     processed_files = db.Column(db.Integer, default=0)

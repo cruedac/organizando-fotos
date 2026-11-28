@@ -158,6 +158,45 @@ def _build_scan_summary(
     }
 
 
+def _build_scan_result(
+    folder_path: str,
+    result: dict,
+    scan_subdirs: bool,
+    timestamp: Optional[datetime] = None
+) -> dict:
+    """Normaliza los resultados de escaneo para las distintas pantallas."""
+    scanned_at = timestamp or datetime.utcnow()
+    summary = _build_scan_summary(
+        folder_path,
+        result.get('totals'),
+        result.get('by_extension'),
+        timestamp=scanned_at,
+        total_size=result.get('total_size')
+    )
+    directory_summaries = [
+        _build_scan_summary(
+            entry.get('path', ''),
+            entry.get('totals') or {},
+            entry.get('by_extension') or {},
+            timestamp=scanned_at,
+            total_size=entry.get('total_size')
+        )
+        for entry in result.get('directories', []) or []
+    ]
+    totals = result.get('totals') or {}
+    return {
+        **result,
+        'folder_path': folder_path,
+        'scan_subdirs': scan_subdirs,
+        'total_files': sum(totals.values()),
+        'summary': summary,
+        'directory_summaries': directory_summaries,
+        'directories_count': len(directory_summaries),
+        'total_size': summary['total_size'],
+        'total_size_human': summary['total_size_human']
+    }
+
+
 @bp.route('/utilidades/analizador', methods=['GET', 'POST'])
 def analyze_media_file():
     analysis = None
@@ -405,31 +444,9 @@ def scan_directory_progress():
                         # Escaneo completado, preparar resultado final
                         result = result_container['result']
                         
-                        scan_timestamp = datetime.utcnow()
-                        directory_summaries = [
-                            {
-                                'path': d['path'],
-                                'totals': d['totals'],
-                                'by_extension': d['by_extension'],
-                                'total_size': d['total_size']
-                            }
-                            for d in result['directories']
-                        ]
-                        
-                        summary = {
-                            'folder_path': folder_path,
-                            'scan_subdirs': scan_subdirs,
-                            'total_size': result.get('total_size', 0),
-                            'scanned_at': scan_timestamp.isoformat()
-                        }
-                        
                         response_data = {
                             'type': 'complete',
-                            'totals': result['totals'],
-                            'by_extension': result['by_extension'],
-                            'summary': summary,
-                            'directory_summaries': directory_summaries,
-                            'directories_count': len(directory_summaries)
+                            **_build_scan_result(folder_path, result, scan_subdirs)
                         }
                         
                         # Enviar evento de finalización
@@ -456,6 +473,7 @@ def scan_directory():
     data = request.get_json()
     folder_path = data.get('folder_path')
     scan_subdirs = data.get('scan_subdirs', True)
+    file_types = data.get('file_types', ['images', 'videos', 'audio'])
     
     # Normalizar la ruta para manejar correctamente las barras en Windows
     folder_path = os.path.normpath(folder_path)
@@ -481,9 +499,9 @@ def scan_directory():
         
     # Obtener las extensiones desde la base de datos
     extensions = {
-        'image': {ft.extension for ft in FileType.query.filter_by(type='image').all()},
-        'video': {ft.extension for ft in FileType.query.filter_by(type='video').all()},
-        'audio': {ft.extension for ft in FileType.query.filter_by(type='audio').all()}
+        'image': {ft.extension for ft in FileType.query.filter_by(type='image').all()} if 'images' in file_types else set(),
+        'video': {ft.extension for ft in FileType.query.filter_by(type='video').all()} if 'videos' in file_types else set(),
+        'audio': {ft.extension for ft in FileType.query.filter_by(type='audio').all()} if 'audio' in file_types else set()
     }
     
     try:
@@ -494,31 +512,7 @@ def scan_directory():
             audio_extensions=extensions['audio'],
             scan_subdirs=scan_subdirs
         )
-        scan_timestamp = datetime.utcnow()
-        summary = _build_scan_summary(
-            folder_path,
-            result.get('totals'),
-            result.get('by_extension'),
-            timestamp=scan_timestamp,
-            total_size=result.get('total_size')
-        )
-        directory_summaries = []
-        for entry in result.get('directories', []) or []:
-            directory_summaries.append(
-                _build_scan_summary(
-                    entry.get('path', ''),
-                    entry.get('totals') or {},
-                    entry.get('by_extension') or {},
-                    timestamp=scan_timestamp,
-                    total_size=entry.get('total_size')
-                )
-            )
-        result['summary'] = summary
-        result['directory_summaries'] = directory_summaries
-        result['directories_count'] = len(directory_summaries)
-        result['total_size'] = summary.get('total_size')
-        result['total_size_human'] = summary.get('total_size_human')
-        return jsonify(result)
+        return jsonify(_build_scan_result(folder_path, result, scan_subdirs))
     except Exception as e:
         return jsonify({
             'error': f'Error al escanear el directorio: {str(e)}'
@@ -602,11 +596,14 @@ def save_scan_summary():
         if directories_count <= 0 and summaries:
             directories_count = len(summaries)
 
-        summary_num_images = _safe_int(summary_details.get('num_images'), totals.get('image', 0))
-        summary_num_videos = _safe_int(summary_details.get('num_videos'), totals.get('video', 0))
+        summary_num_images = _safe_int(summary_details.get('num_images'), _safe_int(totals.get('image'), 0))
+        summary_num_videos = _safe_int(summary_details.get('num_videos'), _safe_int(totals.get('video'), 0))
+        summary_num_audio = _safe_int(summary_details.get('num_audio'), _safe_int(totals.get('audio'), 0))
+        summary_num_other = _safe_int(summary_details.get('num_other'), _safe_int(totals.get('other'), 0))
         summary_year = _safe_optional_int(summary_details.get('year'))
         summary_month_number = _safe_optional_int(summary_details.get('month_number'))
         summary_total_size = _safe_int(summary_details.get('total_size'), summary_total_size)
+        total_files = sum(_safe_int(totals.get(media_type), 0) for media_type in ('image', 'video', 'audio', 'other'))
 
         summary_month_text = summary_details.get('month_text')
         if isinstance(summary_month_text, str):
@@ -629,14 +626,27 @@ def save_scan_summary():
 
         summary_record = PhotoScanSummary(
             path=summary_details.get('path'),
+            directory=summary_details.get('directory') or summary_details.get('path'),
             directories_count=directories_count,
             num_images=summary_num_images,
             num_videos=summary_num_videos,
+            num_audio=summary_num_audio,
+            num_other=summary_num_other,
             year=summary_year,
             month_number=summary_month_number,
             month_text=summary_month_text,
             total_size=summary_total_size,
-            created_at=saved_at
+            total_files=total_files,
+            processed_files=total_files,
+            failed_files=0,
+            status='completed',
+            scan_date=saved_at,
+            created_at=saved_at,
+            file_types_list=[
+                {'extension': extension, 'count': count}
+                for extension, count in by_extension.items()
+                if count > 0
+            ]
         )
 
         for summary in summaries:
