@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import sys
 from pathlib import Path
+from sqlalchemy import inspect, text
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
@@ -18,6 +19,16 @@ def upgrade(engine):
             model.__table__.create(bind=connection, checkfirst=True)
             for index in model.__table__.indexes:
                 index.create(bind=connection, checkfirst=True)
+
+        columns = {
+            column['name']
+            for column in inspect(connection).get_columns('multimedia_index_job')
+        }
+        if 'force_rehash' not in columns:
+            connection.execute(text(
+                'ALTER TABLE multimedia_index_job '
+                'ADD COLUMN force_rehash BOOLEAN NOT NULL DEFAULT 0'
+            ))
 
 
 if __name__ == '__main__':

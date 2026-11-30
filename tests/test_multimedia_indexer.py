@@ -1,14 +1,16 @@
 import hashlib
 import os
 import tempfile
+import threading
 import time
 import unittest
+from datetime import datetime, timedelta
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from unittest.mock import patch
 
 from PIL import Image
-from sqlalchemy import inspect
+from sqlalchemy import inspect, text
 
 from app import create_app, db
 from app.models.multimedia import MultimediaFile, MultimediaIndexJob
@@ -16,7 +18,11 @@ from app.services.multimedia_indexer import (
     calculate_sha256,
     create_index_job,
     get_duplicate_groups,
+    normalize_root,
+    recover_expired_index_jobs,
+    resume_index_job,
     run_index_job,
+    start_index_thread,
 )
 from config import Config
 from migrations.add_multimedia_inventory import upgrade
@@ -36,10 +42,16 @@ class MultimediaIndexerTestCase(unittest.TestCase):
             self.temp_path / 'inventory.db'
         ).replace('\\', '/')
         TestConfig.TESTING = True
+        self.test_config = TestConfig
         self.app = create_app(TestConfig)
         self.client = self.app.test_client()
 
     def tearDown(self):
+        recovered_app = getattr(self, 'recovered_app', None)
+        if recovered_app is not None:
+            with recovered_app.app_context():
+                db.session.remove()
+                db.engine.dispose()
         with self.app.app_context():
             db.session.remove()
             db.drop_all()
@@ -50,9 +62,12 @@ class MultimediaIndexerTestCase(unittest.TestCase):
                 handler.close()
         self.temp_dir.cleanup()
 
-    def run_index(self):
+    def run_index(self, force_rehash=False):
         with self.app.app_context():
-            job = create_index_job(self.root.resolve())
+            job = create_index_job(
+                self.root.resolve(),
+                force_rehash=force_rehash
+            )
             job_id = job.id
         run_index_job(self.app, job_id)
         with self.app.app_context():
@@ -129,6 +144,48 @@ class MultimediaIndexerTestCase(unittest.TestCase):
         self.assertEqual(status, 'completed')
         self.assertEqual((found, processed, skipped), (1, 0, 1))
 
+    def test_force_rehash_recalculates_unchanged_files(self):
+        (self.root / 'verify.mp3').write_bytes(b'verify this hash')
+        self.run_index()
+
+        with patch(
+            'app.services.multimedia_indexer.calculate_sha256',
+            wraps=calculate_sha256
+        ) as calculate:
+            _, status, found, processed, skipped = self.run_index(
+                force_rehash=True
+            )
+
+        self.assertEqual(status, 'completed')
+        self.assertEqual((found, processed, skipped), (1, 1, 0))
+        calculate.assert_called_once()
+
+    def test_file_changed_during_hash_is_not_registered_with_a_digest(self):
+        file_path = self.root / 'changing.mp3'
+        file_path.write_bytes(b'a' * (1024 * 1024))
+        original_fstat = os.fstat
+        calls = []
+
+        def append_during_hash(file_descriptor):
+            if len(calls) == 1:
+                with file_path.open('ab') as changed_file:
+                    changed_file.write(b'changed')
+            calls.append(file_descriptor)
+            return original_fstat(file_descriptor)
+
+        with patch(
+            'app.services.multimedia_indexer.os.fstat',
+            side_effect=append_during_hash
+        ):
+            _, status, _, processed, _ = self.run_index()
+
+        self.assertEqual(status, 'completed_with_errors')
+        self.assertEqual(processed, 0)
+        with self.app.app_context():
+            record = MultimediaFile.query.one()
+            self.assertEqual(record.status, 'error')
+            self.assertIsNone(record.sha256)
+
     def test_changed_file_is_rehashed(self):
         file_path = self.root / 'changed.jpg'
         file_path.write_bytes(b'first')
@@ -178,6 +235,23 @@ class MultimediaIndexerTestCase(unittest.TestCase):
             record = MultimediaFile.query.one()
             self.assertEqual(record.status, 'indexed')
 
+    def test_disconnected_root_does_not_mark_existing_files_missing(self):
+        file_path = self.root / 'still-on-nas.mp3'
+        file_path.write_bytes(b'network file')
+        self.run_index()
+        self.root.rename(self.temp_path / 'media-disconnected')
+
+        _, status, _, _, _ = self.run_index()
+
+        self.assertEqual(status, 'failed')
+        with self.app.app_context():
+            record = MultimediaFile.query.one()
+            self.assertEqual(record.status, 'indexed')
+            self.assertEqual(
+                record.sha256,
+                hashlib.sha256(b'network file').hexdigest()
+            )
+
     def test_read_error_is_recorded_and_other_files_continue(self):
         (self.root / 'unreadable.jpg').write_bytes(b'image bytes')
         (self.root / 'readable.mp3').write_bytes(b'audio bytes')
@@ -217,7 +291,10 @@ class MultimediaIndexerTestCase(unittest.TestCase):
         (self.root / 'api.jpg').write_bytes(b'api image bytes')
         response = self.client.post(
             '/photos/api/inventory/jobs',
-            json={'folder_path': str(self.root.resolve())}
+            json={
+                'folder_path': str(self.root.resolve()),
+                'force_rehash': True,
+            }
         )
         self.assertEqual(response.status_code, 202)
         job_id = response.get_json()['job_id']
@@ -236,6 +313,25 @@ class MultimediaIndexerTestCase(unittest.TestCase):
         self.assertEqual(job['status'], 'completed')
         self.assertEqual(job['files_found'], 1)
         self.assertEqual(job['files_processed'], 1)
+        self.assertTrue(job['force_rehash'])
+
+    def test_inventory_api_rejects_relative_paths_and_invalid_force_flag(self):
+        relative_response = self.client.post(
+            '/photos/api/inventory/jobs',
+            json={'folder_path': 'relative\\folder'}
+        )
+        invalid_flag_response = self.client.post(
+            '/photos/api/inventory/jobs',
+            json={
+                'folder_path': str(self.root.resolve()),
+                'force_rehash': 'yes',
+            }
+        )
+
+        self.assertEqual(relative_response.status_code, 400)
+        self.assertEqual(invalid_flag_response.status_code, 400)
+        with self.app.app_context():
+            self.assertEqual(MultimediaIndexJob.query.count(), 0)
 
     def test_interrupted_job_can_be_resumed(self):
         (self.root / 'resume.mp3').write_bytes(b'resume me')
@@ -263,6 +359,117 @@ class MultimediaIndexerTestCase(unittest.TestCase):
 
         self.assertEqual(job_data['status'], 'completed')
         self.assertEqual(job_data['files_processed'], 1)
+
+    def test_startup_recovers_expired_job_and_resume_reuses_saved_hashes(self):
+        file_path = self.root / 'already-saved.mp3'
+        file_path.write_bytes(b'persisted hash')
+        job_id, status, _, _, _ = self.run_index()
+        self.assertEqual(status, 'completed')
+        with self.app.app_context():
+            job = MultimediaIndexJob.query.get(job_id)
+            job.status = 'running'
+            job.active_lock = 'inventory'
+            job.lease_expires_at = datetime.utcnow() - timedelta(seconds=1)
+            db.session.commit()
+
+        self.recovered_app = create_app(self.test_config)
+        with self.recovered_app.app_context():
+            recovered = MultimediaIndexJob.query.get(job_id)
+            self.assertEqual(recovered.status, 'interrupted')
+            self.assertIsNone(recovered.active_lock)
+
+        response = self.client.post(
+            '/photos/api/inventory/jobs/{}/resume'.format(job_id)
+        )
+        self.assertEqual(response.status_code, 202)
+        deadline = time.time() + 5
+        while time.time() < deadline:
+            status_response = self.client.get(
+                '/photos/api/inventory/jobs/{}'.format(job_id)
+            )
+            job_data = status_response.get_json()
+            if job_data['status'] in ('completed', 'completed_with_errors', 'failed'):
+                break
+            time.sleep(0.02)
+
+        self.assertEqual(job_data['status'], 'completed')
+        self.assertEqual(job_data['files_processed'], 0)
+        self.assertEqual(job_data['files_skipped'], 1)
+
+    def test_force_rehash_setting_is_preserved_when_resuming(self):
+        file_path = self.root / 'force-after-resume.mp3'
+        file_path.write_bytes(b'force even when unchanged')
+        job_id, _, _, _, _ = self.run_index()
+        with self.app.app_context():
+            job = MultimediaIndexJob.query.get(job_id)
+            job.status = 'interrupted'
+            job.active_lock = None
+            job.force_rehash = True
+            db.session.commit()
+
+        response = self.client.post(
+            '/photos/api/inventory/jobs/{}/resume'.format(job_id)
+        )
+        self.assertEqual(response.status_code, 202)
+        deadline = time.time() + 5
+        while time.time() < deadline:
+            status_response = self.client.get(
+                '/photos/api/inventory/jobs/{}'.format(job_id)
+            )
+            job_data = status_response.get_json()
+            if job_data['status'] in ('completed', 'completed_with_errors', 'failed'):
+                break
+            time.sleep(0.02)
+
+        self.assertEqual(job_data['status'], 'completed')
+        self.assertEqual(job_data['files_processed'], 1)
+        self.assertTrue(job_data['force_rehash'])
+
+    def test_hash_committed_before_interruption_is_reused_after_restart(self):
+        file_path = self.root / 'committed-before-restart.mp3'
+        file_path.write_bytes(b'keep this calculated hash')
+        with self.app.app_context():
+            job = create_index_job(self.root.resolve())
+            job_id = job.id
+
+        def interrupt_after_one_file(root, extension_types, on_walk_error, on_directory):
+            on_directory()
+            yield file_path, 'audio'
+            raise SystemExit('simulated process restart')
+
+        with patch(
+            'app.services.multimedia_indexer._iter_files',
+            side_effect=interrupt_after_one_file
+        ):
+            with self.assertRaises(SystemExit):
+                run_index_job(self.app, job_id)
+
+        expected_hash = hashlib.sha256(file_path.read_bytes()).hexdigest()
+        with self.app.app_context():
+            saved_file = MultimediaFile.query.one()
+            self.assertEqual(saved_file.sha256, expected_hash)
+            job = MultimediaIndexJob.query.get(job_id)
+            job.lease_expires_at = datetime.utcnow() - timedelta(seconds=1)
+            db.session.commit()
+
+        self.recovered_app = create_app(self.test_config)
+        response = self.client.post(
+            '/photos/api/inventory/jobs/{}/resume'.format(job_id)
+        )
+        self.assertEqual(response.status_code, 202)
+        deadline = time.time() + 5
+        while time.time() < deadline:
+            status_response = self.client.get(
+                '/photos/api/inventory/jobs/{}'.format(job_id)
+            )
+            job_data = status_response.get_json()
+            if job_data['status'] in ('completed', 'completed_with_errors', 'failed'):
+                break
+            time.sleep(0.02)
+
+        self.assertEqual(job_data['status'], 'completed')
+        self.assertEqual(job_data['files_processed'], 0)
+        self.assertEqual(job_data['files_skipped'], 1)
 
     def test_resume_reuses_hash_for_files_already_indexed(self):
         (self.root / 'resume-unchanged.mp3').write_bytes(b'already indexed')
@@ -310,6 +517,81 @@ class MultimediaIndexerTestCase(unittest.TestCase):
         with self.app.app_context():
             self.assertEqual(MultimediaFile.query.count(), 0)
 
+        linked_root = self.temp_path / 'linked-root'
+        try:
+            linked_root.symlink_to(self.root, target_is_directory=True)
+        except OSError as exc:
+            self.skipTest('El sistema no permite crear enlaces simbólicos: {}'.format(exc))
+        with self.assertRaises(ValueError):
+            normalize_root(str(linked_root))
+
+        parent_link = self.temp_path / 'linked-parent'
+        try:
+            parent_link.symlink_to(self.temp_path, target_is_directory=True)
+        except OSError as exc:
+            self.skipTest('El sistema no permite crear enlaces simbólicos: {}'.format(exc))
+        with self.assertRaises(ValueError):
+            normalize_root(str(parent_link / 'media'))
+
+    def test_expired_local_worker_is_not_recovered_or_resumed_twice(self):
+        started = threading.Event()
+        release = threading.Event()
+        finished = threading.Event()
+
+        with self.app.app_context():
+            job = create_index_job(self.root.resolve())
+            job.status = 'running'
+            job.lease_expires_at = datetime.utcnow() - timedelta(seconds=1)
+            db.session.commit()
+            job_id = job.id
+
+        def blocked_worker(app, worker_job_id):
+            started.set()
+            release.wait(2)
+            finished.set()
+
+        try:
+            with patch(
+                'app.services.multimedia_indexer.run_index_job',
+                side_effect=blocked_worker
+            ):
+                start_index_thread(self.app, job_id)
+                self.assertTrue(started.wait(2))
+                with self.app.app_context():
+                    self.assertEqual(recover_expired_index_jobs(), 0)
+                    job = MultimediaIndexJob.query.get(job_id)
+                    self.assertEqual(job.status, 'running')
+                    with self.assertRaises(RuntimeError):
+                        resume_index_job(job_id)
+                release.set()
+                self.assertTrue(finished.wait(2))
+        finally:
+            release.set()
+
+    def test_starting_same_job_twice_uses_one_worker(self):
+        started = threading.Event()
+        release = threading.Event()
+        finished = threading.Event()
+
+        def blocked_worker(app, job_id):
+            started.set()
+            release.wait(2)
+            finished.set()
+
+        try:
+            with patch(
+                'app.services.multimedia_indexer.run_index_job',
+                side_effect=blocked_worker
+            ) as worker:
+                start_index_thread(self.app, 987654)
+                self.assertTrue(started.wait(2))
+                start_index_thread(self.app, 987654)
+                release.set()
+                self.assertTrue(finished.wait(2))
+                self.assertEqual(worker.call_count, 1)
+        finally:
+            release.set()
+
     def test_inventory_migration_is_idempotent_and_does_not_change_scan_tables(self):
         with self.app.app_context():
             before_columns = {
@@ -317,6 +599,11 @@ class MultimediaIndexerTestCase(unittest.TestCase):
                 for column in inspect(db.engine).get_columns('photos_scan')
             }
             upgrade(db.engine)
+            upgrade(db.engine)
+            with db.engine.begin() as connection:
+                connection.execute(text(
+                    'ALTER TABLE multimedia_index_job DROP COLUMN force_rehash'
+                ))
             upgrade(db.engine)
             after_columns = {
                 column['name']
@@ -336,6 +623,7 @@ class MultimediaIndexerTestCase(unittest.TestCase):
         self.assertIn('sha256', inventory_columns)
         self.assertIn('last_seen_token', inventory_columns)
         self.assertIn('active_lock', job_columns)
+        self.assertIn('force_rehash', job_columns)
 
 
 if __name__ == '__main__':

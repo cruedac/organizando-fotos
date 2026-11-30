@@ -26,6 +26,14 @@ share/python-wheels/
 *.egg
 MANIFEST
 
+#Bases de datos
+/data/*.db
+/data/*.bk
+/data/multimedia.kk
+/data/backup/
+/imports/Cintas.csv
+/imports/Cintas.sql
+
 # Entornos virtuales
 .venv/
 .venv_linux/

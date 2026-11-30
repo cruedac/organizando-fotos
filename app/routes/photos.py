@@ -29,6 +29,11 @@ bp = Blueprint('photos', __name__, url_prefix='/photos')
 def start_multimedia_index():
     """Create and start a durable multimedia inventory job."""
     data = request.get_json(silent=True) or {}
+    if not isinstance(data, dict):
+        return jsonify({'error': 'El cuerpo JSON debe ser un objeto.'}), 400
+    force_rehash = data.get('force_rehash', False)
+    if not isinstance(force_rehash, bool):
+        return jsonify({'error': 'force_rehash debe ser booleano.'}), 400
     try:
         root = normalize_root(data.get('folder_path'))
     except ValueError as exc:
@@ -46,7 +51,7 @@ def start_multimedia_index():
         return jsonify({'error': 'No se pudo acceder a la carpeta indicada.'}), 400
 
     try:
-        job = create_index_job(root)
+        job = create_index_job(root, force_rehash=force_rehash)
     except RuntimeError as exc:
         active_job = MultimediaIndexJob.query.filter_by(
             active_lock='inventory'

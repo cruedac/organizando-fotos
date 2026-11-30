@@ -26,6 +26,13 @@ El inventario persistente de archivos multimedia (`multimedia_file` y
 inventario identifica archivos por su ruta normalizada y los trabajos guardan
 su propio estado reanudable.
 
+Al iniciar la aplicación, los trabajos cuyo lease venció se marcan como
+interrumpidos, pero no se reanudan automáticamente. Se pueden reanudar desde
+`POST /photos/api/inventory/jobs/<id>/resume`. Para recalcular todos los hashes
+de un nuevo trabajo, envía `force_rehash: true` junto a `folder_path` en
+`POST /photos/api/inventory/jobs`; por defecto se reutilizan hashes cuando
+coinciden el tamaño y `mtime_ns` del archivo.
+
 **Orden de creación**: El script `database/init_database.py` las ejecuta en el orden correcto
 considerando las dependencias de claves foráneas.
 

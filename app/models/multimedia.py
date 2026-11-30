@@ -46,6 +46,7 @@ class MultimediaIndexJob(db.Model):
     active_lock = db.Column(db.String(30), unique=True)
     status = db.Column(db.String(24), nullable=False, default='pending', index=True)
     scan_token = db.Column(db.String(36), nullable=False)
+    force_rehash = db.Column(db.Boolean, nullable=False, default=False)
     files_found = db.Column(db.Integer, nullable=False, default=0)
     files_processed = db.Column(db.Integer, nullable=False, default=0)
     files_skipped = db.Column(db.Integer, nullable=False, default=0)
