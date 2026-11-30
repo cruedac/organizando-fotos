@@ -34,7 +34,13 @@ def init_existing_tables(app):
         
         # Buscar tablas dinámicas (excluyendo las tablas del sistema)
         for table_name in existing_tables:
-            if table_name not in ['file_types', 'dynamic_table', 'table_field']:
+            if table_name not in [
+                'file_types',
+                'dynamic_table',
+                'table_field',
+                'multimedia_file',
+                'multimedia_index_job'
+            ]:
                 # Verificar si ya existe en dynamic_table
                 if not DynamicTable.query.filter_by(name=table_name).first():
                     # Crear entrada en dynamic_table

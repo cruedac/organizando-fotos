@@ -20,6 +20,12 @@ Los archivos contienen las definiciones SQL puras de cada tabla:
 - `photo_scans.py` - Tablas de escaneo de fotos (photos_scan y photos_scan_summary)
 - `dynamic_tables.py` - Sistema de tablas dinámicas creadas por el usuario
 
+El inventario persistente de archivos multimedia (`multimedia_file` y
+`multimedia_index_job`) se crea mediante la migración aditiva
+`migrations/add_multimedia_inventory.py`. No depende de `photos_scan`: el
+inventario identifica archivos por su ruta normalizada y los trabajos guardan
+su propio estado reanudable.
+
 **Orden de creación**: El script `database/init_database.py` las ejecuta en el orden correcto
 considerando las dependencias de claves foráneas.
 

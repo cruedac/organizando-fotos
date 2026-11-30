@@ -57,7 +57,9 @@ def create_app(config_class=Config):
     import os
     os.makedirs(os.path.dirname(app.config['SQLALCHEMY_DATABASE_URI'].replace('sqlite:///', '')), exist_ok=True)
     
+    from migrations.add_multimedia_inventory import upgrade as upgrade_multimedia_inventory
     with app.app_context():
+        upgrade_multimedia_inventory(db.engine)
         db.create_all()
     from .models.database import (
         ensure_table_field_description_column,

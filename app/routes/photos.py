@@ -1,7 +1,16 @@
 from flask import Blueprint, render_template, request, jsonify, current_app, redirect, url_for, Response, abort, send_file
 from app.models.database import PhotoScan, PhotoScanSummary, FileType
+from app.models.multimedia import MultimediaIndexJob
 from app.services.file_scanner import scan_for_media_recursive
 from app.services.media_metadata import format_size
+from app.services.multimedia_indexer import (
+    create_index_job,
+    get_duplicate_groups,
+    get_index_job,
+    normalize_root,
+    resume_index_job,
+    start_index_thread,
+)
 from app import db
 from datetime import datetime
 from pathlib import Path
@@ -14,6 +23,83 @@ import time
 import json
 
 bp = Blueprint('photos', __name__, url_prefix='/photos')
+
+
+@bp.route('/api/inventory/jobs', methods=['POST'])
+def start_multimedia_index():
+    """Create and start a durable multimedia inventory job."""
+    data = request.get_json(silent=True) or {}
+    try:
+        root = normalize_root(data.get('folder_path'))
+    except ValueError as exc:
+        return jsonify({'error': str(exc)}), 400
+    except FileNotFoundError:
+        return jsonify({'error': 'La carpeta indicada no existe.'}), 404
+    except NotADirectoryError:
+        return jsonify({'error': 'La ruta indicada no es una carpeta.'}), 400
+    except PermissionError:
+        return jsonify({'error': 'No hay permisos para acceder a la carpeta.'}), 403
+    except RuntimeError as exc:
+        return jsonify({'error': str(exc)}), 400
+    except OSError as exc:
+        current_app.logger.warning('No se pudo validar la carpeta %s: %s', data.get('folder_path'), exc)
+        return jsonify({'error': 'No se pudo acceder a la carpeta indicada.'}), 400
+
+    try:
+        job = create_index_job(root)
+    except RuntimeError as exc:
+        active_job = MultimediaIndexJob.query.filter_by(
+            active_lock='inventory'
+        ).first()
+        return jsonify({
+            'error': str(exc),
+            'job_id': active_job.id if active_job else None
+        }), 409
+
+    start_index_thread(current_app._get_current_object(), job.id)
+    return jsonify({
+        'job_id': job.id,
+        'status': 'pending',
+        'progress_url': url_for('photos.get_multimedia_index_job', job_id=job.id),
+        'resume_url': url_for('photos.resume_multimedia_index_job', job_id=job.id),
+    }), 202
+
+
+@bp.route('/api/inventory/jobs/<int:job_id>', methods=['GET'])
+def get_multimedia_index_job(job_id):
+    """Return persisted progress for an inventory job."""
+    job = get_index_job(job_id)
+    if job is None:
+        abort(404)
+    return jsonify(job)
+
+
+@bp.route('/api/inventory/jobs/<int:job_id>/resume', methods=['POST'])
+def resume_multimedia_index_job(job_id):
+    """Resume an interrupted job from its root, reusing unchanged file hashes."""
+    try:
+        job = resume_index_job(job_id)
+    except RuntimeError as exc:
+        return jsonify({'error': str(exc)}), 409
+    if job is None:
+        abort(404)
+
+    start_index_thread(current_app._get_current_object(), job.id)
+    return jsonify({
+        'job_id': job.id,
+        'status': 'pending',
+        'progress_url': url_for('photos.get_multimedia_index_job', job_id=job.id),
+    }), 202
+
+
+@bp.route('/api/inventory/duplicates', methods=['GET'])
+def get_multimedia_duplicates():
+    """Return exact duplicate files grouped by SHA-256."""
+    limit = request.args.get('limit', default=100, type=int)
+    if limit is None or limit < 1 or limit > 500:
+        return jsonify({'error': 'limit debe estar entre 1 y 500.'}), 400
+    return jsonify({'groups': get_duplicate_groups(limit=limit)})
+
 
 @bp.route('/')
 def index():

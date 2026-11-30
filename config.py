@@ -26,7 +26,13 @@ class Config:
     
     # Extensiones permitidas (movidas desde create_db.py)
     ALLOWED_EXTENSIONS = {
-        'image': {'.jpg', '.jpeg', '.png', '.gif', '.bmp', '.tiff', '.webp', '.heic', '.svg', '.raw', '.cr2', '.cr3'},
+        'image': {
+            '.jpg', '.jpeg', '.png', '.gif', '.bmp', '.tif', '.tiff', '.webp',
+            '.heic', '.heif', '.avif', '.svg', '.raw', '.cr2', '.cr3', '.nef',
+            '.nrw', '.arw', '.srf', '.sr2', '.dng', '.orf', '.rw2', '.pef',
+            '.raf', '.3fr', '.fff', '.iiq', '.kdc', '.dcr', '.mos', '.mef',
+            '.mrw', '.erf', '.rwl', '.x3f'
+        },
         'video': {'.mp4', '.avi', '.mov', '.wmv', '.flv', '.mkv'},
         'audio': {'.mp3', '.wav', '.ogg', '.aac', '.flac'}
     }
