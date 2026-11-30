@@ -1,0 +1,75 @@
+{% extends 'base.html' %}
+
+{% block title %}Archivos de {{ scan.end_name or scan.path }}{% endblock %}
+
+{% block content %}
+<div class="container mt-4">
+    <div class="d-flex flex-column flex-md-row justify-content-between align-items-md-center mb-4 gap-3">
+        <div>
+            <h1>Archivos de la carpeta</h1>
+            <p class="mb-1 text-break"><strong>Ruta:</strong> {{ scan.path }}</p>
+            <p class="mb-0">{{ image_files|length }} imagen(es)</p>
+        </div>
+        <a
+            href="{{ url_for('photos.scan_summary_detail', id=summary.id) }}"
+            class="btn btn-outline-secondary"
+        >
+            Volver al detalle
+        </a>
+    </div>
+
+    {% if image_files %}
+    <div class="row row-cols-1 row-cols-sm-2 row-cols-lg-3 row-cols-xl-4 g-3">
+        {% for image in image_files %}
+        <div class="col">
+            <article class="card h-100">
+                {% if image.thumbnail_supported %}
+                <div class="gallery-thumbnail d-flex align-items-center justify-content-center bg-dark text-light"
+                     style="height: 220px;">
+                    <img
+                        src="{{ image.thumbnail_url }}"
+                        class="card-img-top"
+                        alt="{{ image.name }}"
+                        loading="lazy"
+                        style="height: 220px; object-fit: cover;"
+                    >
+                    <div class="gallery-thumbnail-fallback d-none">
+                        Miniatura no disponible
+                    </div>
+                </div>
+                {% else %}
+                <div
+                    class="d-flex align-items-center justify-content-center bg-dark text-light"
+                    role="img"
+                    aria-label="Miniatura no disponible para {{ image.name }}"
+                    style="height: 220px;"
+                >
+                    <span class="fs-1">{{ image.name.rsplit('.', 1)[-1]|upper }}</span>
+                </div>
+                {% endif %}
+                <div class="card-body">
+                    <h2 class="h6 text-break mb-1">{{ image.name }}</h2>
+                    <small class="text-muted">{{ image.size }}</small>
+                </div>
+            </article>
+        </div>
+        {% endfor %}
+    </div>
+    {% else %}
+    <div class="alert alert-info" role="status">
+        No hay imágenes compatibles registradas en esta carpeta.
+    </div>
+    {% endif %}
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+    document.querySelectorAll('.gallery-thumbnail img').forEach(image => {
+        image.addEventListener('error', () => {
+            image.hidden = true;
+            image.nextElementSibling.classList.remove('d-none');
+        });
+    });
+</script>
+{% endblock %}

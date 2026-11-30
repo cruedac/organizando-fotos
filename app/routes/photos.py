@@ -1,10 +1,13 @@
-from flask import Blueprint, render_template, request, jsonify, current_app, redirect, url_for, Response, abort
+from flask import Blueprint, render_template, request, jsonify, current_app, redirect, url_for, Response, abort, send_file
 from app.models.database import PhotoScan, PhotoScanSummary, FileType
 from app.services.file_scanner import scan_for_media_recursive
 from app.services.media_metadata import format_size
 from app import db
 from datetime import datetime
 from pathlib import Path
+from io import BytesIO
+from PIL import Image, ImageOps
+import rawpy
 import threading
 import queue
 import time
@@ -186,6 +189,12 @@ def scan_summary_detail(id):
     ).order_by(PhotoScan.path.asc()).all()
     root_path = summary.path.replace('/', '\\').rstrip('\\').casefold()
     root_prefix = root_path + '\\'
+    media_extensions = {
+        file_type.extension.lower()
+        for file_type in FileType.query.filter(
+            FileType.type.in_(['image', 'video', 'audio'])
+        ).all()
+    }
     scan_details = []
     for scan in scans:
         scan_path = scan.path.replace('/', '\\').rstrip('\\').casefold()
@@ -195,7 +204,27 @@ def scan_summary_detail(id):
             depth = scan_path[len(root_prefix):].count('\\') + 1
         else:
             depth = 0
-        scan_details.append((scan, format_size(scan.total_size or 0), depth))
+
+        has_media_files = False
+        folder = Path(scan.path)
+        try:
+            if folder.is_dir():
+                has_media_files = any(
+                    item.is_file()
+                    and not item.is_symlink()
+                    and item.suffix.lower() in media_extensions
+                    for item in folder.iterdir()
+                )
+        except OSError as exc:
+            current_app.logger.warning(
+                "No se pudo comprobar si la carpeta contiene archivos multimedia %s: %s",
+                folder,
+                exc
+            )
+
+        scan_details.append(
+            (scan, format_size(scan.total_size or 0), depth, has_media_files)
+        )
 
     if not scan_details:
         abort(404)
@@ -205,6 +234,142 @@ def scan_summary_detail(id):
         summary=summary,
         scan_details=scan_details
     )
+
+@bp.route('/scan-summary/<int:id>/detail/<int:scan_id>/files')
+def scan_folder_files(id, scan_id):
+    """Muestra una galería de imágenes de una carpeta incluida en el escaneo."""
+    summary = PhotoScanSummary.query.get_or_404(id)
+    scan = PhotoScan.query.filter_by(
+        id=scan_id,
+        photos_scan_summary=summary.id
+    ).first_or_404()
+    folder = Path(scan.path)
+
+    if not folder.is_dir():
+        abort(404)
+
+    image_extensions = {
+        file_type.extension.lower()
+        for file_type in FileType.query.filter_by(type='image').all()
+    }
+
+    try:
+        image_files = []
+        for image_path in folder.iterdir():
+            if not image_path.is_file() or image_path.suffix.lower() not in image_extensions:
+                continue
+            try:
+                file_size = image_path.stat().st_size
+            except OSError as exc:
+                current_app.logger.warning(
+                    "No se pudo leer el archivo de imagen %s: %s", image_path, exc
+                )
+                continue
+
+            image_extension = image_path.suffix.lower()
+            image_files.append({
+                'name': image_path.name,
+                'size': format_size(file_size),
+                'thumbnail_supported': (
+                    image_extension == '.cr2'
+                    or image_extension in Image.registered_extensions()
+                ),
+                'thumbnail_url': url_for(
+                    'photos.scan_image_thumbnail',
+                    id=summary.id,
+                    scan_id=scan.id,
+                    filename=image_path.name
+                )
+            })
+    except PermissionError:
+        current_app.logger.warning("Sin permisos para listar la carpeta %s", folder)
+        abort(403)
+    except OSError as exc:
+        current_app.logger.error("Error listando la carpeta %s: %s", folder, exc)
+        abort(500)
+
+    image_files.sort(key=lambda image: image['name'].casefold())
+    return render_template(
+        'photos/scan_gallery.html',
+        summary=summary,
+        scan=scan,
+        image_files=image_files
+    )
+
+@bp.route('/scan-summary/<int:id>/detail/<int:scan_id>/thumbnail/<path:filename>')
+def scan_image_thumbnail(id, scan_id, filename):
+    """Genera una miniatura JPEG de una imagen registrada en la carpeta escaneada."""
+    summary = PhotoScanSummary.query.get_or_404(id)
+    scan = PhotoScan.query.filter_by(
+        id=scan_id,
+        photos_scan_summary=summary.id
+    ).first_or_404()
+
+    if Path(filename).name != filename or '/' in filename or '\\' in filename:
+        abort(404)
+
+    image_extensions = {
+        file_type.extension.lower()
+        for file_type in FileType.query.filter_by(type='image').all()
+    }
+    image_path = Path(scan.path) / filename
+    image_extension = image_path.suffix.lower()
+    if (
+        image_extension not in image_extensions
+        or (
+            image_extension != '.cr2'
+            and image_extension not in Image.registered_extensions()
+        )
+    ):
+        abort(404)
+
+    try:
+        folder = Path(scan.path).resolve(strict=True)
+        resolved_image = image_path.resolve(strict=True)
+    except FileNotFoundError:
+        abort(404)
+    except PermissionError:
+        current_app.logger.warning("Sin permisos para leer la carpeta %s", scan.path)
+        abort(403)
+    except OSError as exc:
+        current_app.logger.error("Error resolviendo la ruta de imagen %s: %s", image_path, exc)
+        abort(500)
+
+    if resolved_image.parent != folder or not resolved_image.is_file():
+        abort(404)
+
+    try:
+        if image_extension == '.cr2':
+            with rawpy.imread(str(resolved_image)) as raw_image:
+                raw_thumbnail = raw_image.extract_thumb()
+            if raw_thumbnail.format == rawpy.ThumbFormat.JPEG:
+                source_image = Image.open(BytesIO(raw_thumbnail.data))
+            elif raw_thumbnail.format == rawpy.ThumbFormat.BITMAP:
+                source_image = Image.fromarray(raw_thumbnail.data)
+            else:
+                abort(415)
+        else:
+            source_image = Image.open(resolved_image)
+
+        with source_image as source:
+            thumbnail = ImageOps.exif_transpose(source)
+            thumbnail.thumbnail((360, 240))
+            thumbnail = thumbnail.convert('RGB')
+            output = BytesIO()
+            thumbnail.save(output, format='JPEG', quality=82, optimize=True)
+    except (
+        OSError,
+        ValueError,
+        Image.DecompressionBombError,
+        rawpy.LibRawError
+    ) as exc:
+        current_app.logger.warning("No se pudo generar miniatura para %s: %s", image_path, exc)
+        abort(415)
+
+    output.seek(0)
+    response = send_file(output, mimetype='image/jpeg', max_age=300)
+    response.headers['X-Content-Type-Options'] = 'nosniff'
+    return response
 
 @bp.route('/scan-summary/<int:id>/edit', methods=['GET', 'POST'])
 def edit_scan_summary(id):

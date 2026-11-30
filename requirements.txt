@@ -2,6 +2,7 @@ Flask==2.0.3
 Flask-SQLAlchemy==2.5.1
 Flask-Caching==1.11.1
 Pillow>=10.0.0
+rawpy>=0.19.0
 # Eliminado python-magic (requiere libmagic del sistema)
 # Eliminado watchdog (solo para autoreload en desarrollo)
 python-dotenv==0.20.0

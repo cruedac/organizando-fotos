@@ -31,10 +31,11 @@
                             <th scope="col">Tipos</th>
                             <th scope="col">Fecha de escaneo</th>
                             <th scope="col">Año / mes</th>
+                            <th scope="col">Archivos</th>
                         </tr>
                     </thead>
                     <tbody>
-                        {% for scan, total_size_formatted, depth in scan_details %}
+                        {% for scan, total_size_formatted, depth, has_media_files in scan_details %}
                         <tr>
                             <td class="text-break" style="padding-left: {{ 0.5 + depth * 1.25 }}rem;">
                                 {{ scan.path }}
@@ -57,6 +58,18 @@
                                     {{ scan.month_number or '' }}{% if scan.month_text %} {{ scan.month_text }}{% endif %}
                                 {% else %}
                                     No disponible
+                                {% endif %}
+                            </td>
+                            <td>
+                                {% if has_media_files %}
+                                <a
+                                    class="btn btn-sm btn-outline-primary"
+                                    href="{{ url_for('photos.scan_folder_files', id=summary.id, scan_id=scan.id) }}"
+                                    target="_blank"
+                                    rel="noopener"
+                                >
+                                    Ver archivos
+                                </a>
                                 {% endif %}
                             </td>
                         </tr>
