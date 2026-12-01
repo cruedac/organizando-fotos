@@ -3,7 +3,13 @@ Paquete de modelos de la aplicación
 """
 
 from .database import FileType, DynamicTable, TableField, TipoSoporte, PhotoScan, PhotoScanSummary
-from .multimedia import MultimediaFile, MultimediaIndexJob
+from .multimedia import (
+    MultimediaFile,
+    MultimediaDuplicateReview,
+    MultimediaIndexJob,
+    MultimediaOperationLock,
+    MultimediaVisualJob,
+)
 from .movie import Movie
 
 __all__ = [
@@ -15,5 +21,8 @@ __all__ = [
     'PhotoScan',
     'PhotoScanSummary',
     'MultimediaFile',
-    'MultimediaIndexJob'
+    'MultimediaDuplicateReview',
+    'MultimediaIndexJob',
+    'MultimediaVisualJob',
+    'MultimediaOperationLock',
 ]

@@ -1,0 +1,103 @@
+{% extends 'base.html' %}
+
+{% block title %}Revisión de duplicados{% endblock %}
+
+{% block content %}
+<main class="container py-3" id="duplicateReview"
+      data-groups-url="{{ url_for('photos.get_duplicate_review_groups') }}"
+      data-review-url="{{ url_for('photos.save_duplicate_review', digest='__digest__') }}"
+      data-thumbnail-url="{{ url_for('photos.get_duplicate_thumbnail', file_id=0) }}">
+    <div class="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-3">
+        <div>
+            <h1 class="h2 mb-1">Duplicados exactos</h1>
+            <p class="text-muted mb-0">Los grupos se forman solo por SHA-256. No se modifica ningún original.</p>
+        </div>
+        <a class="btn btn-outline-secondary" href="{{ url_for('photos.inventory_dashboard') }}">Volver al inventario</a>
+    </div>
+
+    <div class="alert alert-info">
+        Las copias de un grupo tienen contenido idéntico. La aplicación no elige automáticamente cuál conservar.
+        Marcar una copia como candidata no borra, mueve ni cambia ningún archivo.
+    </div>
+
+    <section class="row g-3 mb-4" aria-label="Resumen de duplicados">
+        <div class="col-6 col-lg"><div class="border rounded p-3 h-100"><span class="small text-muted">Grupos</span><div class="fs-4" data-summary="group_count">—</div></div></div>
+        <div class="col-6 col-lg"><div class="border rounded p-3 h-100"><span class="small text-muted">Archivos implicados</span><div class="fs-4" data-summary="file_count">—</div></div></div>
+        <div class="col-6 col-lg"><div class="border rounded p-3 h-100"><span class="small text-muted">Pendientes</span><div class="fs-4" data-summary="pending_groups">—</div></div></div>
+        <div class="col-6 col-lg"><div class="border rounded p-3 h-100"><span class="small text-muted">Revisados</span><div class="fs-4" data-summary="reviewed_groups">—</div></div></div>
+        <div class="col-12 col-lg"><div class="border rounded p-3 h-100"><span class="small text-muted">Espacio potencialmente recuperable</span><div class="fs-4" data-summary="recoverable_bytes">—</div></div></div>
+    </section>
+
+    <section class="card">
+        <div class="card-header">
+            <h2 class="h5 mb-0">Grupos</h2>
+        </div>
+        <div class="card-body">
+            <div class="row g-2 align-items-end mb-3">
+                <div class="col-sm-6 col-lg-3">
+                    <label class="form-label" for="duplicateSort">Ordenar por</label>
+                    <select class="form-select" id="duplicateSort">
+                        <option value="copies">Número de copias</option>
+                        <option value="size">Espacio recuperable</option>
+                        <option value="location">Ubicación</option>
+                        <option value="review">Estado de revisión</option>
+                    </select>
+                </div>
+                <div class="col-sm-6 col-lg-2">
+                    <label class="form-label" for="duplicateOrder">Sentido</label>
+                    <select class="form-select" id="duplicateOrder">
+                        <option value="desc">Descendente</option>
+                        <option value="asc">Ascendente</option>
+                    </select>
+                </div>
+                <div class="col-sm-6 col-lg-2">
+                    <label class="form-label" for="duplicateLocation">Ubicación</label>
+                    <select class="form-select" id="duplicateLocation">
+                        <option value="all">Todas</option>
+                        <option value="local">Disco local</option>
+                        <option value="nas">NAS / red</option>
+                    </select>
+                </div>
+                <div class="col-sm-6 col-lg-2">
+                    <label class="form-label" for="duplicateReviewState">Revisión</label>
+                    <select class="form-select" id="duplicateReviewState">
+                        <option value="all">Todas</option>
+                        <option value="pending">Pendientes</option>
+                        <option value="reviewed">Revisados</option>
+                    </select>
+                </div>
+                <div class="col-sm-6 col-lg-2">
+                    <label class="form-label" for="minCopies">Mínimo de copias</label>
+                    <input class="form-control" id="minCopies" type="number" min="2" value="2">
+                </div>
+                <div class="col-sm-6 col-lg-2">
+                    <label class="form-label" for="maxCopies">Máximo de copias</label>
+                    <input class="form-control" id="maxCopies" type="number" min="2" placeholder="Sin límite">
+                </div>
+                <div class="col-sm-6 col-lg-2">
+                    <label class="form-label" for="minRecoverable">Mín. bytes extra</label>
+                    <input class="form-control" id="minRecoverable" type="number" min="0" value="0">
+                </div>
+                <div class="col-sm-6 col-lg-2">
+                    <label class="form-label" for="maxRecoverable">Máx. bytes extra</label>
+                    <input class="form-control" id="maxRecoverable" type="number" min="0" placeholder="Sin límite">
+                </div>
+                <div class="col-lg-3 d-grid">
+                    <button class="btn btn-outline-primary" type="button" id="refreshDuplicateGroups">Actualizar</button>
+                </div>
+            </div>
+            <div id="duplicateReviewError" class="alert alert-danger d-none" role="alert"></div>
+            <div id="duplicateGroups" aria-live="polite"></div>
+            <div class="d-flex justify-content-between align-items-center mt-3">
+                <button class="btn btn-sm btn-outline-secondary" type="button" id="duplicatePrevious" disabled>Anterior</button>
+                <span class="small text-muted" id="duplicatePageStatus">Página 1</span>
+                <button class="btn btn-sm btn-outline-secondary" type="button" id="duplicateNext" disabled>Siguiente</button>
+            </div>
+        </div>
+    </section>
+</main>
+{% endblock %}
+
+{% block scripts %}
+<script src="{{ url_for('static', filename='js/duplicate_review.js') }}"></script>
+{% endblock %}

@@ -1,6 +1,7 @@
 from flask import Blueprint, render_template, request, jsonify, current_app, redirect, url_for, Response, abort, send_file
 from app.models.database import PhotoScan, PhotoScanSummary, FileType
 from app.models.multimedia import MultimediaIndexJob
+from app.models.multimedia import MultimediaVisualJob
 from app.services.file_scanner import scan_for_media_recursive
 from app.services.media_metadata import format_size
 from app.services.multimedia_indexer import (
@@ -10,6 +11,32 @@ from app.services.multimedia_indexer import (
     normalize_root,
     resume_index_job,
     start_index_thread,
+)
+from app.services.visual_indexer import (
+    create_visual_job,
+    get_visual_job,
+    resume_visual_job,
+    start_visual_thread,
+)
+from app.services.visual_hashing import VISUAL_HASH_VERSION
+from app.services.visual_similarity import build_similar_groups, get_visual_file
+from app.services.multimedia_dashboard import (
+    folder_access_allowed,
+    get_inventory_overview,
+    is_managed_folder,
+    list_allowed_roots,
+    list_child_directories,
+    list_inventory_files,
+    list_inventory_jobs,
+    operation_lock_scope,
+    resolve_managed_folder,
+)
+from app.services.duplicate_review import (
+    DuplicateReviewError,
+    get_duplicate_group_files,
+    get_duplicate_review_page,
+    get_thumbnail_path,
+    save_file_decision,
 )
 from app import db
 from datetime import datetime
@@ -21,8 +48,64 @@ import threading
 import queue
 import time
 import json
+import os
 
 bp = Blueprint('photos', __name__, url_prefix='/photos')
+
+
+def _dashboard_folder(data):
+    if 'root_id' not in data:
+        return normalize_root(data.get('folder_path'))
+    if 'folder_path' in data:
+        raise ValueError('Usa una raíz permitida, no una ruta absoluta.')
+    _, folder = resolve_managed_folder(
+        current_app.config,
+        data.get('root_id'),
+        data.get('relative_path', ''),
+    )
+    return folder
+
+
+def _integer_query_arg(name, default=None):
+    value = request.args.get(name)
+    if value is None:
+        return default
+    try:
+        return int(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError('El parámetro {} debe ser un entero.'.format(name)) from exc
+
+
+def _ensure_root_idle(root_path: str, excluded_job=None) -> None:
+    from app.services.multimedia_indexer import recover_expired_index_jobs
+    from app.services.visual_indexer import recover_expired_visual_jobs
+
+    recover_expired_index_jobs()
+    recover_expired_visual_jobs()
+    target_path = os.path.normcase(os.path.normpath(root_path))
+    active_jobs = [
+        ('inventory', job)
+        for job in MultimediaIndexJob.query.filter(
+            MultimediaIndexJob.status.in_(('pending', 'running'))
+        ).all()
+    ] + [
+        ('visual', job)
+        for job in MultimediaVisualJob.query.filter(
+            MultimediaVisualJob.status.in_(('pending', 'running'))
+        ).all()
+    ]
+    for job_type, job in active_jobs:
+        if excluded_job == (job_type, job.id):
+            continue
+        existing_path = os.path.normcase(os.path.normpath(job.root_path))
+        try:
+            common_path = os.path.commonpath((target_path, existing_path))
+        except ValueError:
+            continue
+        if common_path in (target_path, existing_path):
+            raise RuntimeError(
+                'Ya hay un trabajo activo en esta carpeta o una carpeta contenida.'
+            )
 
 
 @bp.route('/api/inventory/jobs', methods=['POST'])
@@ -35,7 +118,7 @@ def start_multimedia_index():
     if not isinstance(force_rehash, bool):
         return jsonify({'error': 'force_rehash debe ser booleano.'}), 400
     try:
-        root = normalize_root(data.get('folder_path'))
+        root = _dashboard_folder(data)
     except ValueError as exc:
         return jsonify({'error': str(exc)}), 400
     except FileNotFoundError:
@@ -49,9 +132,16 @@ def start_multimedia_index():
     except OSError as exc:
         current_app.logger.warning('No se pudo validar la carpeta %s: %s', data.get('folder_path'), exc)
         return jsonify({'error': 'No se pudo acceder a la carpeta indicada.'}), 400
+    if not folder_access_allowed(current_app.config, str(root)):
+        return jsonify({'error': 'La carpeta está fuera de las raíces autorizadas.'}), 403
 
     try:
-        job = create_index_job(root, force_rehash=force_rehash)
+        _ensure_root_idle(os.path.normcase(os.path.normpath(str(root))))
+        job = create_index_job(
+            root,
+            force_rehash=force_rehash,
+            operation_root=Path(operation_lock_scope(current_app.config, str(root))),
+        )
     except RuntimeError as exc:
         active_job = MultimediaIndexJob.query.filter_by(
             active_lock='inventory'
@@ -82,8 +172,23 @@ def get_multimedia_index_job(job_id):
 @bp.route('/api/inventory/jobs/<int:job_id>/resume', methods=['POST'])
 def resume_multimedia_index_job(job_id):
     """Resume an interrupted job from its root, reusing unchanged file hashes."""
+    existing_job = MultimediaIndexJob.query.get(job_id)
+    if existing_job is None:
+        abort(404)
+    if not folder_access_allowed(current_app.config, existing_job.root_path):
+        return jsonify({'error': 'La carpeta está fuera de las raíces autorizadas.'}), 403
     try:
-        job = resume_index_job(job_id)
+        _ensure_root_idle(
+            existing_job.root_path,
+            excluded_job=('inventory', job_id),
+        )
+        job = resume_index_job(
+            job_id,
+            operation_root=Path(operation_lock_scope(
+                current_app.config,
+                existing_job.root_path,
+            )),
+        )
     except RuntimeError as exc:
         return jsonify({'error': str(exc)}), 409
     if job is None:
@@ -104,6 +209,442 @@ def get_multimedia_duplicates():
     if limit is None or limit < 1 or limit > 500:
         return jsonify({'error': 'limit debe estar entre 1 y 500.'}), 400
     return jsonify({'groups': get_duplicate_groups(limit=limit)})
+
+
+@bp.route('/inventory')
+def inventory_dashboard():
+    return render_template(
+        'photos/inventory.html',
+        visual_enabled=current_app.config.get('VISUAL_ANALYSIS_ENABLED', True),
+    )
+
+
+@bp.route('/inventory/duplicates')
+def duplicate_review_page():
+    return render_template('photos/duplicate_review.html')
+
+
+@bp.route('/api/inventory/duplicate-review', methods=['GET'])
+def get_duplicate_review_groups():
+    try:
+        result = get_duplicate_review_page(
+            current_app.config,
+            page=_integer_query_arg('page', 1),
+            per_page=_integer_query_arg('per_page', 20),
+            sort=request.args.get('sort', 'copies'),
+            order=request.args.get('order', 'desc'),
+            location=request.args.get('location', 'all'),
+            review=request.args.get('review', 'all'),
+            min_copies=_integer_query_arg('min_copies', 2),
+            max_copies=_integer_query_arg('max_copies'),
+            min_size=_integer_query_arg('min_size', 0),
+            max_size=_integer_query_arg('max_size'),
+        )
+    except ValueError as exc:
+        return jsonify({'error': str(exc)}), 400
+    return jsonify(result)
+
+
+@bp.route('/api/inventory/duplicate-review/<digest>', methods=['PUT'])
+def save_duplicate_review(digest):
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify({'error': 'El cuerpo JSON debe ser un objeto.'}), 400
+    try:
+        result = save_file_decision(
+            current_app.config,
+            digest,
+            data.get('file_id'),
+            data.get('state'),
+        )
+    except DuplicateReviewError as exc:
+        return jsonify({'error': str(exc)}), 400
+    return jsonify(result)
+
+
+@bp.route('/api/inventory/duplicate-review/<digest>', methods=['GET'])
+def get_duplicate_review_group_files(digest):
+    try:
+        result = get_duplicate_group_files(
+            current_app.config,
+            digest,
+            page=_integer_query_arg('page', 1),
+            per_page=_integer_query_arg('per_page', 24),
+        )
+    except DuplicateReviewError as exc:
+        return jsonify({'error': str(exc)}), 400
+    return jsonify(result)
+
+
+@bp.route('/api/inventory/duplicate-review/<int:file_id>/thumbnail', methods=['GET'])
+def get_duplicate_thumbnail(file_id):
+    try:
+        thumbnail_path = get_thumbnail_path(current_app.config, file_id)
+    except FileNotFoundError as exc:
+        return jsonify({'error': str(exc)}), 404
+    except PermissionError as exc:
+        return jsonify({'error': str(exc)}), 403
+    except ValueError as exc:
+        return jsonify({'error': str(exc)}), 415
+    return send_file(
+        thumbnail_path,
+        mimetype='image/jpeg',
+        conditional=True,
+        max_age=86400,
+    )
+
+
+@bp.route('/api/inventory/folders', methods=['GET'])
+def get_inventory_roots():
+    return jsonify({'roots': list_allowed_roots(current_app.config)})
+
+
+@bp.route('/api/inventory/folders/<int:root_id>', methods=['GET'])
+def browse_inventory_folder(root_id):
+    relative_path = request.args.get('path', '')
+    try:
+        root, folder = resolve_managed_folder(
+            current_app.config,
+            root_id,
+            relative_path,
+        )
+        children = list_child_directories(folder, root)
+    except ValueError as exc:
+        return jsonify({'error': str(exc)}), 400
+    except FileNotFoundError:
+        return jsonify({'error': 'La carpeta ya no está disponible.'}), 404
+    except PermissionError:
+        return jsonify({'error': 'No hay permisos para consultar esta carpeta.'}), 403
+    except OSError as exc:
+        current_app.logger.warning('No se pudo consultar una carpeta permitida: %s', exc)
+        return jsonify({'error': 'No se pudo consultar la carpeta seleccionada.'}), 400
+    return jsonify({
+        'relative_path': str(folder.relative_to(root)),
+        'directories': children,
+    })
+
+
+@bp.route('/api/inventory/dashboard/jobs', methods=['GET'])
+def get_inventory_dashboard_jobs():
+    try:
+        _, folder = resolve_managed_folder(
+            current_app.config,
+            request.args.get('root_id', type=int),
+            request.args.get('path', ''),
+        )
+    except ValueError as exc:
+        return jsonify({'error': str(exc)}), 400
+    except FileNotFoundError:
+        return jsonify({'error': 'La carpeta ya no está disponible.'}), 404
+    except PermissionError:
+        return jsonify({'error': 'No hay permisos para consultar esta carpeta.'}), 403
+    except OSError as exc:
+        current_app.logger.warning('No se pudo consultar la carpeta del historial: %s', exc)
+        return jsonify({'error': 'No se pudo consultar la carpeta seleccionada.'}), 400
+    try:
+        _ensure_root_idle(os.path.normcase(os.path.normpath(str(folder))))
+    except RuntimeError:
+        pass
+    return jsonify({
+        'jobs': list_inventory_jobs(os.path.normcase(os.path.normpath(str(folder))))
+    })
+
+
+@bp.route('/api/inventory/dashboard/jobs/<job_type>/<int:job_id>/resume', methods=['POST'])
+def resume_inventory_dashboard_job(job_type, job_id):
+    if job_type not in ('inventory', 'visual'):
+        abort(404)
+    job_model = MultimediaIndexJob if job_type == 'inventory' else MultimediaVisualJob
+    job = job_model.query.get(job_id)
+    if job is None:
+        abort(404)
+    if not is_managed_folder(current_app.config, job.root_path):
+        return jsonify({'error': 'La carpeta del trabajo ya no está permitida.'}), 403
+    try:
+        _ensure_root_idle(job.root_path, excluded_job=(job_type, job_id))
+        if job_type == 'inventory':
+            job = resume_index_job(
+                job_id,
+                operation_root=Path(operation_lock_scope(
+                    current_app.config,
+                    job.root_path,
+                )),
+            )
+            thread_starter = start_index_thread
+        else:
+            if not current_app.config.get('VISUAL_ANALYSIS_ENABLED', True):
+                return jsonify({'error': 'El análisis visual no está disponible.'}), 503
+            job = resume_visual_job(
+                job_id,
+                operation_root=Path(operation_lock_scope(
+                    current_app.config,
+                    job.root_path,
+                )),
+            )
+            thread_starter = start_visual_thread
+    except RuntimeError as exc:
+        return jsonify({'error': str(exc)}), 409
+    if job is None:
+        abort(404)
+    thread_starter(current_app._get_current_object(), job.id)
+    return jsonify({'job_id': job.id, 'status': 'pending'}), 202
+
+
+@bp.route('/api/inventory/dashboard/overview', methods=['GET'])
+def get_inventory_dashboard_overview():
+    try:
+        _, folder = resolve_managed_folder(
+            current_app.config,
+            request.args.get('root_id', type=int),
+            request.args.get('path', ''),
+        )
+    except ValueError as exc:
+        return jsonify({'error': str(exc)}), 400
+    except FileNotFoundError:
+        return jsonify({'error': 'La carpeta ya no está disponible.'}), 404
+    except PermissionError:
+        return jsonify({'error': 'No hay permisos para consultar esta carpeta.'}), 403
+    except OSError as exc:
+        current_app.logger.warning('No se pudo consultar la carpeta del inventario: %s', exc)
+        return jsonify({'error': 'No se pudo consultar la carpeta seleccionada.'}), 400
+    return jsonify(get_inventory_overview(
+        os.path.normcase(os.path.normpath(str(folder)))
+    ))
+
+
+@bp.route('/api/inventory/dashboard/files', methods=['GET'])
+def get_inventory_dashboard_files():
+    page = request.args.get('page', default=1, type=int)
+    per_page = request.args.get('per_page', default=50, type=int)
+    if page is None or page < 1 or per_page is None or not 1 <= per_page <= 100:
+        return jsonify({'error': 'La paginación no es válida.'}), 400
+    try:
+        _, folder = resolve_managed_folder(
+            current_app.config,
+            request.args.get('root_id', type=int),
+            request.args.get('path', ''),
+        )
+    except ValueError as exc:
+        return jsonify({'error': str(exc)}), 400
+    except FileNotFoundError:
+        return jsonify({'error': 'La carpeta ya no está disponible.'}), 404
+    except PermissionError:
+        return jsonify({'error': 'No hay permisos para consultar esta carpeta.'}), 403
+    except OSError as exc:
+        current_app.logger.warning('No se pudo consultar la carpeta del inventario: %s', exc)
+        return jsonify({'error': 'No se pudo consultar la carpeta seleccionada.'}), 400
+    return jsonify(list_inventory_files(
+        os.path.normcase(os.path.normpath(str(folder))),
+        page,
+        per_page,
+    ))
+
+
+@bp.route('/api/inventory/dashboard/duplicates', methods=['GET'])
+def get_inventory_dashboard_duplicates():
+    limit = request.args.get('limit', default=100, type=int)
+    if limit is None or not 1 <= limit <= 500:
+        return jsonify({'error': 'limit debe estar entre 1 y 500.'}), 400
+    try:
+        _, folder = resolve_managed_folder(
+            current_app.config,
+            request.args.get('root_id', type=int),
+            request.args.get('path', ''),
+        )
+    except ValueError as exc:
+        return jsonify({'error': str(exc)}), 400
+    except FileNotFoundError:
+        return jsonify({'error': 'La carpeta ya no está disponible.'}), 404
+    except PermissionError:
+        return jsonify({'error': 'No hay permisos para consultar esta carpeta.'}), 403
+    except OSError as exc:
+        current_app.logger.warning('No se pudieron consultar duplicados en la carpeta: %s', exc)
+        return jsonify({'error': 'No se pudo consultar la carpeta seleccionada.'}), 400
+    return jsonify({
+        'groups': get_duplicate_groups(
+            limit=limit,
+            root_path=os.path.normcase(os.path.normpath(str(folder))),
+            include_paths=False,
+        )
+    })
+
+
+@bp.route('/api/inventory/dashboard/visual-groups', methods=['GET'])
+def get_inventory_dashboard_visual_groups():
+    if not current_app.config.get('VISUAL_ANALYSIS_ENABLED', True):
+        return jsonify({'error': 'El análisis visual no está disponible.'}), 503
+    level = request.args.get('level', 'moderate')
+    limit = request.args.get('limit', default=100, type=int)
+    try:
+        _, folder = resolve_managed_folder(
+            current_app.config,
+            request.args.get('root_id', type=int),
+            request.args.get('path', ''),
+        )
+        groups = build_similar_groups(
+            current_app.config['VISUAL_SIMILARITY_THRESHOLDS'],
+            level=level,
+            limit=limit,
+            algorithm_version=VISUAL_HASH_VERSION,
+            root_path=os.path.normcase(os.path.normpath(str(folder))),
+        )
+    except ValueError as exc:
+        return jsonify({'error': str(exc)}), 400
+    except FileNotFoundError:
+        return jsonify({'error': 'La carpeta ya no está disponible.'}), 404
+    except PermissionError:
+        return jsonify({'error': 'No hay permisos para consultar esta carpeta.'}), 403
+    except OSError as exc:
+        current_app.logger.warning('No se pudo consultar similitud en la carpeta: %s', exc)
+        return jsonify({'error': 'No se pudo consultar la carpeta seleccionada.'}), 400
+    return jsonify({
+        'level': level,
+        'algorithm_version': VISUAL_HASH_VERSION,
+        'thresholds': current_app.config['VISUAL_SIMILARITY_THRESHOLDS'][level],
+        'groups': groups,
+    })
+
+
+@bp.route('/api/inventory/visual/jobs', methods=['POST'])
+def start_visual_analysis():
+    """Start an independent perceptual-hash job for a library or selected IDs."""
+    data = request.get_json(silent=True) or {}
+    if not isinstance(data, dict):
+        return jsonify({'error': 'El cuerpo JSON debe ser un objeto.'}), 400
+    force_reanalysis = data.get('force_reanalysis', False)
+    if not isinstance(force_reanalysis, bool):
+        return jsonify({'error': 'force_reanalysis debe ser booleano.'}), 400
+    file_ids = data.get('file_ids')
+    if file_ids is not None:
+        if not isinstance(file_ids, list) or len(file_ids) > current_app.config.get(
+            'VISUAL_MAX_SELECTED_FILES', 1000
+        ):
+            return jsonify({'error': 'file_ids debe contener como máximo 1000 elementos.'}), 400
+    try:
+        if not current_app.config.get('VISUAL_ANALYSIS_ENABLED', True):
+            return jsonify({'error': 'El análisis visual no está disponible.'}), 503
+        root = _dashboard_folder(data)
+        if not folder_access_allowed(current_app.config, str(root)):
+            return jsonify({'error': 'La carpeta está fuera de las raíces autorizadas.'}), 403
+        _ensure_root_idle(os.path.normcase(os.path.normpath(str(root))))
+        job = create_visual_job(
+            root,
+            file_ids=file_ids,
+            force_reanalysis=force_reanalysis,
+            operation_root=Path(operation_lock_scope(current_app.config, str(root))),
+        )
+    except ValueError as exc:
+        return jsonify({'error': str(exc)}), 400
+    except FileNotFoundError:
+        return jsonify({'error': 'La carpeta indicada no existe.'}), 404
+    except NotADirectoryError:
+        return jsonify({'error': 'La ruta indicada no es una carpeta.'}), 400
+    except PermissionError:
+        return jsonify({'error': 'No hay permisos para acceder a la carpeta.'}), 403
+    except RuntimeError as exc:
+        active_job = MultimediaVisualJob.query.filter_by(
+            active_lock='visual'
+        ).first()
+        return jsonify({
+            'error': str(exc),
+            'job_id': active_job.id if active_job else None,
+        }), 409
+    except OSError as exc:
+        current_app.logger.warning(
+            'No se pudo validar la carpeta para análisis visual: %s',
+            exc,
+        )
+        return jsonify({'error': 'No se pudo acceder a la carpeta indicada.'}), 400
+
+    start_visual_thread(current_app._get_current_object(), job.id)
+    return jsonify({
+        'job_id': job.id,
+        'status': 'pending',
+        'algorithm_version': VISUAL_HASH_VERSION,
+        'progress_url': url_for('photos.get_visual_analysis_job', job_id=job.id),
+        'resume_url': url_for('photos.resume_visual_analysis_job', job_id=job.id),
+    }), 202
+
+
+@bp.route('/api/inventory/visual/jobs/<int:job_id>', methods=['GET'])
+def get_visual_analysis_job(job_id):
+    job = get_visual_job(job_id)
+    if job is None:
+        abort(404)
+    return jsonify(job)
+
+
+@bp.route('/api/inventory/visual/jobs/<int:job_id>/resume', methods=['POST'])
+def resume_visual_analysis_job(job_id):
+    existing_job = MultimediaVisualJob.query.get(job_id)
+    if existing_job is None:
+        abort(404)
+    if not folder_access_allowed(current_app.config, existing_job.root_path):
+        return jsonify({'error': 'La carpeta está fuera de las raíces autorizadas.'}), 403
+    if not current_app.config.get('VISUAL_ANALYSIS_ENABLED', True):
+        return jsonify({'error': 'El análisis visual no está disponible.'}), 503
+    try:
+        _ensure_root_idle(
+            existing_job.root_path,
+            excluded_job=('visual', job_id),
+        )
+        job = resume_visual_job(
+            job_id,
+            operation_root=Path(operation_lock_scope(
+                current_app.config,
+                existing_job.root_path,
+            )),
+        )
+    except RuntimeError as exc:
+        return jsonify({'error': str(exc)}), 409
+    if job is None:
+        abort(404)
+    start_visual_thread(current_app._get_current_object(), job.id)
+    return jsonify({
+        'job_id': job.id,
+        'status': 'pending',
+        'progress_url': url_for('photos.get_visual_analysis_job', job_id=job.id),
+    }), 202
+
+
+@bp.route('/api/inventory/visual/files/<int:file_id>', methods=['GET'])
+def get_visual_analysis(file_id):
+    result = get_visual_file(file_id)
+    if result is None:
+        abort(404)
+    return jsonify(result)
+
+
+@bp.route('/api/inventory/visual/groups', methods=['GET'])
+def get_visual_similarity_groups():
+    if not current_app.config.get('VISUAL_ANALYSIS_ENABLED', True):
+        return jsonify({'error': 'El análisis visual no está disponible.'}), 503
+    level = request.args.get('level', 'moderate')
+    limit = request.args.get('limit', default=100, type=int)
+    try:
+        groups = build_similar_groups(
+            current_app.config['VISUAL_SIMILARITY_THRESHOLDS'],
+            level=level,
+            limit=limit,
+            algorithm_version=VISUAL_HASH_VERSION,
+        )
+    except ValueError as exc:
+        return jsonify({'error': str(exc)}), 400
+    return jsonify({
+        'level': level,
+        'algorithm_version': VISUAL_HASH_VERSION,
+        'thresholds': current_app.config['VISUAL_SIMILARITY_THRESHOLDS'][level],
+        'groups': groups,
+    })
+
+
+@bp.route('/api/inventory/visual/thresholds', methods=['GET'])
+def get_visual_similarity_thresholds():
+    return jsonify({
+        'algorithm_version': VISUAL_HASH_VERSION,
+        'metric': '64-bit Hamming distance; lower is more similar.',
+        'levels': current_app.config['VISUAL_SIMILARITY_THRESHOLDS'],
+    })
 
 
 @bp.route('/')

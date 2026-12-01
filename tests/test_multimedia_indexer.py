@@ -7,13 +7,18 @@ import unittest
 from datetime import datetime, timedelta
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from PIL import Image
 from sqlalchemy import inspect, text
 
 from app import create_app, db
-from app.models.multimedia import MultimediaFile, MultimediaIndexJob
+from app.models.multimedia import (
+    MultimediaFile,
+    MultimediaIndexJob,
+    MultimediaOperationLock,
+)
 from app.services.multimedia_indexer import (
     calculate_sha256,
     create_index_job,
@@ -101,6 +106,7 @@ class MultimediaIndexerTestCase(unittest.TestCase):
             self.assertEqual((record.width, record.height), (32, 18))
             self.assertEqual(record.status, 'indexed')
             self.assertEqual(MultimediaIndexJob.query.get(job_id).status, 'completed')
+            self.assertEqual(MultimediaOperationLock.query.count(), 0)
         self.assertEqual(image_path.read_bytes(), original_bytes)
         self.assertEqual(image_path.stat().st_mtime_ns, original_mtime)
 
@@ -286,6 +292,35 @@ class MultimediaIndexerTestCase(unittest.TestCase):
             self.assertEqual(record.sha256, hashlib.sha256(raw_file.read_bytes()).hexdigest())
             self.assertIsNone(record.width)
             self.assertIsNone(record.height)
+
+    def test_rawpy_without_metadata_attribute_does_not_fail_inventory(self):
+        raw_file = self.root / 'camera-file.cr2'
+        raw_file.write_bytes(b'RAW file bytes')
+
+        class RawImageWithoutMetadata:
+            sizes = SimpleNamespace(width=6000, height=4000)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc_value, traceback):
+                return False
+
+        with patch(
+            'app.services.multimedia_indexer.rawpy.imread',
+            return_value=RawImageWithoutMetadata(),
+        ):
+            _, status, found, processed, skipped = self.run_index()
+
+        self.assertEqual(status, 'completed')
+        self.assertEqual((found, processed, skipped), (1, 1, 0))
+        with self.app.app_context():
+            record = MultimediaFile.query.one()
+            self.assertEqual(
+                record.sha256,
+                hashlib.sha256(raw_file.read_bytes()).hexdigest(),
+            )
+            self.assertEqual((record.width, record.height), (6000, 4000))
 
     def test_job_api_starts_and_persists_progress(self):
         (self.root / 'api.jpg').write_bytes(b'api image bytes')

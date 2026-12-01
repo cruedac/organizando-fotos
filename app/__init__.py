@@ -58,11 +58,15 @@ def create_app(config_class=Config):
     os.makedirs(os.path.dirname(app.config['SQLALCHEMY_DATABASE_URI'].replace('sqlite:///', '')), exist_ok=True)
     
     from migrations.add_multimedia_inventory import upgrade as upgrade_multimedia_inventory
+    from migrations.add_duplicate_review import upgrade as upgrade_duplicate_review
     from app.services.multimedia_indexer import recover_expired_index_jobs
+    from app.services.visual_indexer import recover_expired_visual_jobs
     with app.app_context():
         upgrade_multimedia_inventory(db.engine)
+        upgrade_duplicate_review(db.engine)
         db.create_all()
         recover_expired_index_jobs()
+        recover_expired_visual_jobs()
     from .models.database import (
         ensure_table_field_description_column,
         ensure_photos_scan_table,

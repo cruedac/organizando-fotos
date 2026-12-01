@@ -31,6 +31,7 @@ MANIFEST
 /data/*.bk
 /data/multimedia.kk
 /data/backup/
+/data/thumbnails/
 /imports/Cintas.csv
 /imports/Cintas.sql
 

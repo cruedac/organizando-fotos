@@ -18,7 +18,15 @@ from sqlalchemy.exc import IntegrityError
 
 from app import db
 from app.models.database import FileType
-from app.models.multimedia import MultimediaFile, MultimediaIndexJob
+from app.models.multimedia import (
+    MultimediaDuplicateReview,
+    MultimediaFile,
+    MultimediaIndexJob,
+)
+from app.services.multimedia_operation_lock import (
+    acquire_operation_lock,
+    release_operation_lock,
+)
 from app.services.media_metadata import read_image_metadata
 
 HASH_BLOCK_SIZE = 1024 * 1024
@@ -41,6 +49,15 @@ class FileChangedDuringIndexError(OSError):
 
 class WorkerLeaseLost(RuntimeError):
     """Raised when another request has resumed or claimed this indexing job."""
+
+
+def valid_sha256_condition():
+    """SQL predicate shared by exact-duplicate queries."""
+    return and_(
+        MultimediaFile.sha256.isnot(None),
+        func.length(MultimediaFile.sha256) == 64,
+        MultimediaFile.sha256.op('GLOB')('[0-9a-f]' * 64),
+    )
 
 
 def normalize_path(path: Path) -> str:
@@ -135,7 +152,7 @@ def _extract_image_metadata(file_path: Path) -> Dict[str, object]:
     try:
         if extension in RAW_EXTENSIONS:
             with rawpy.imread(str(file_path)) as raw_image:
-                raw_metadata = raw_image.metadata
+                raw_metadata = getattr(raw_image, 'metadata', None)
                 sizes = raw_image.sizes
                 captured_at = getattr(raw_metadata, 'timestamp', None)
                 if isinstance(captured_at, (int, float)):
@@ -276,6 +293,9 @@ def recover_expired_index_jobs() -> int:
         active_worker_ids = tuple(_active_worker_ids)
     if active_worker_ids:
         query = query.filter(~MultimediaIndexJob.id.in_(active_worker_ids))
+    expired_jobs = query.all()
+    for job in expired_jobs:
+        release_operation_lock(job.scan_token)
     recovered = query.update({
         'status': 'interrupted',
         'active_lock': None,
@@ -288,7 +308,8 @@ def recover_expired_index_jobs() -> int:
 
 def create_index_job(
     root: Path,
-    force_rehash: bool = False
+    force_rehash: bool = False,
+    operation_root: Optional[Path] = None,
 ) -> MultimediaIndexJob:
     recover_expired_index_jobs()
     canonical_root = normalize_path(root)
@@ -303,6 +324,13 @@ def create_index_job(
     )
     db.session.add(job)
     try:
+        db.session.flush()
+        acquire_operation_lock(
+            normalize_path(operation_root or root),
+            'inventory',
+            job.id,
+            job.scan_token,
+        )
         db.session.commit()
     except IntegrityError:
         db.session.rollback()
@@ -310,7 +338,10 @@ def create_index_job(
     return job
 
 
-def resume_index_job(job_id: int) -> Optional[MultimediaIndexJob]:
+def resume_index_job(
+    job_id: int,
+    operation_root: Optional[Path] = None,
+) -> Optional[MultimediaIndexJob]:
     recover_expired_index_jobs()
     with _worker_registry_lock:
         if job_id in _active_worker_ids:
@@ -330,6 +361,7 @@ def resume_index_job(job_id: int) -> Optional[MultimediaIndexJob]:
     except (OSError, ValueError):
         raise RuntimeError('La carpeta que se estaba indexando no está disponible.')
 
+    previous_token = job.scan_token
     job.status = 'pending'
     job.active_lock = 'inventory'
     job.scan_token = str(uuid.uuid4())
@@ -346,6 +378,13 @@ def resume_index_job(job_id: int) -> Optional[MultimediaIndexJob]:
     job.finished_at = None
     job.updated_at = now
     try:
+        release_operation_lock(previous_token)
+        acquire_operation_lock(
+            normalize_path(operation_root or root),
+            'inventory',
+            job.id,
+            job.scan_token,
+        )
         db.session.commit()
     except IntegrityError:
         db.session.rollback()
@@ -453,6 +492,18 @@ def _index_file(
     existing.filename = file_path.name
     existing.extension = file_path.suffix.lower()
     existing.media_type = media_type
+    identity_changed = (
+        existing.id is not None
+        and (
+            existing.sha256 != digest
+            or existing.size_bytes != final_stat.st_size
+            or existing.mtime_ns != final_stat.st_mtime_ns
+        )
+    )
+    if identity_changed:
+        MultimediaDuplicateReview.query.filter_by(file_id=existing.id).delete(
+            synchronize_session=False
+        )
     existing.size_bytes = final_stat.st_size
     existing.mtime_ns = final_stat.st_mtime_ns
     existing.sha256 = digest
@@ -484,6 +535,16 @@ def _mark_missing(root_path: str, scan_token: str) -> None:
         MultimediaFile.last_seen_token.is_(None),
         MultimediaFile.last_seen_token != scan_token
     )
+    missing_ids = db.session.query(MultimediaFile.id).filter(
+        in_root,
+        unseen,
+    ).all()
+    if missing_ids:
+        MultimediaDuplicateReview.query.filter(
+            MultimediaDuplicateReview.file_id.in_(
+                [record_id for (record_id,) in missing_ids]
+            )
+        ).delete(synchronize_session=False)
     MultimediaFile.query.filter(in_root, unseen).update(
         {'status': 'missing', 'error_message': None},
         synchronize_session=False
@@ -604,6 +665,7 @@ def run_index_job(app, job_id: int) -> None:
             current_job.lease_expires_at = None
             current_job.finished_at = datetime.utcnow()
             current_job.updated_at = current_job.finished_at
+            release_operation_lock(scan_token)
             db.session.commit()
         except WorkerLeaseLost as exc:
             db.session.rollback()
@@ -627,20 +689,34 @@ def run_index_job(app, job_id: int) -> None:
                 failed_job.finished_at = datetime.utcnow()
                 failed_job.updated_at = failed_job.finished_at
                 failed_job.error_message = str(exc)[:4000]
+                release_operation_lock(scan_token)
                 db.session.commit()
 
 
-def get_duplicate_groups(limit: int = 100) -> list:
+def get_duplicate_groups(
+    limit: int = 100,
+    root_path: Optional[str] = None,
+    include_paths: bool = True,
+) -> list:
     """Return exact duplicate groups identified by equal SHA-256 digests."""
+    query = db.session.query(
+        MultimediaFile.sha256,
+        func.count(MultimediaFile.id).label('file_count')
+    ).filter(
+        MultimediaFile.status == 'indexed',
+        valid_sha256_condition(),
+    )
+    if root_path is not None:
+        prefix = root_path.rstrip(os.sep) + os.sep
+        query = query.filter(or_(
+            MultimediaFile.folder_path == root_path,
+            and_(
+                MultimediaFile.folder_path >= prefix,
+                MultimediaFile.folder_path < prefix + '\uffff',
+            ),
+        ))
     groups = (
-        db.session.query(
-            MultimediaFile.sha256,
-            func.count(MultimediaFile.id).label('file_count')
-        )
-        .filter(
-            MultimediaFile.status == 'indexed',
-            MultimediaFile.sha256.isnot(None)
-        )
+        query
         .group_by(MultimediaFile.sha256)
         .having(func.count(MultimediaFile.id) > 1)
         .order_by(MultimediaFile.sha256)
@@ -649,15 +725,24 @@ def get_duplicate_groups(limit: int = 100) -> list:
     )
     results = []
     for digest, count in groups:
-        files = MultimediaFile.query.filter_by(
+        files_query = MultimediaFile.query.filter_by(
             sha256=digest,
             status='indexed'
-        ).order_by(MultimediaFile.path).all()
+        )
+        if root_path is not None:
+            files_query = files_query.filter(or_(
+                MultimediaFile.folder_path == root_path,
+                and_(
+                    MultimediaFile.folder_path >= prefix,
+                    MultimediaFile.folder_path < prefix + '\uffff',
+                ),
+            ))
+        files = files_query.order_by(MultimediaFile.path).all()
         results.append({
             'sha256': digest,
             'file_count': count,
             'files': [{
-                'path': file.path,
+                **({'path': file.path} if include_paths else {}),
                 'filename': file.filename,
                 'size_bytes': file.size_bytes,
                 'media_type': file.media_type,

@@ -36,3 +36,19 @@ class Config:
         'video': {'.mp4', '.avi', '.mov', '.wmv', '.flv', '.mkv'},
         'audio': {'.mp3', '.wav', '.ogg', '.aac', '.flac'}
     }
+
+    VISUAL_HASH_VERSION = 1
+    VISUAL_MAX_IMAGE_PIXELS = 40000000
+    VISUAL_JOB_BATCH_SIZE = 25
+    VISUAL_MAX_SELECTED_FILES = 1000
+    VISUAL_SIMILARITY_THRESHOLDS = {
+        'very_high': {'phash': 4, 'dhash': 4},
+        'high': {'phash': 8, 'dhash': 8},
+        'moderate': {'phash': 12, 'dhash': 12},
+    }
+    MULTIMEDIA_ALLOWED_ROOTS = [
+        path.strip()
+        for path in os.getenv('MULTIMEDIA_ALLOWED_ROOTS', '').split(os.pathsep)
+        if path.strip()
+    ]
+    VISUAL_ANALYSIS_ENABLED = True

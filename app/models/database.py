@@ -39,7 +39,9 @@ def init_existing_tables(app):
                 'dynamic_table',
                 'table_field',
                 'multimedia_file',
-                'multimedia_index_job'
+                'multimedia_index_job',
+                'multimedia_visual_job',
+                'multimedia_operation_lock',
             ]:
                 # Verificar si ya existe en dynamic_table
                 if not DynamicTable.query.filter_by(name=table_name).first():

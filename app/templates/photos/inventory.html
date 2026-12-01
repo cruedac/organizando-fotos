@@ -1,0 +1,211 @@
+{% extends 'base.html' %}
+
+{% block title %}Inventario multimedia{% endblock %}
+
+{% block content %}
+<div class="container py-3" id="inventoryDashboard"
+     data-roots-url="{{ url_for('photos.get_inventory_roots') }}"
+     data-folder-url="{{ url_for('photos.browse_inventory_folder', root_id=0) }}"
+     data-jobs-url="{{ url_for('photos.get_inventory_dashboard_jobs') }}"
+     data-overview-url="{{ url_for('photos.get_inventory_dashboard_overview') }}"
+     data-files-url="{{ url_for('photos.get_inventory_dashboard_files') }}"
+     data-duplicates-url="{{ url_for('photos.get_inventory_dashboard_duplicates') }}"
+     data-visual-groups-url="{{ url_for('photos.get_inventory_dashboard_visual_groups') }}"
+     data-resume-url="{{ url_for('photos.resume_inventory_dashboard_job', job_type='inventory', job_id=0) }}"
+     data-inventory-start-url="{{ url_for('photos.start_multimedia_index') }}"
+     data-visual-start-url="{{ url_for('photos.start_visual_analysis') }}"
+     data-visual-enabled="{{ 'true' if visual_enabled else 'false' }}">
+    <div class="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-3">
+        <div>
+            <h1 class="h2 mb-1">Inventario multimedia</h1>
+            <p class="text-muted mb-0">Indexación persistente y análisis visual; no modifica los originales.</p>
+        </div>
+        <div class="d-flex gap-2">
+            <a class="btn btn-outline-primary" href="{{ url_for('photos.duplicate_review_page') }}">Revisar duplicados</a>
+            <a class="btn btn-outline-secondary" href="{{ url_for('photos.hub') }}">Centro de Fotos</a>
+        </div>
+    </div>
+
+    <div class="alert alert-info">
+        <strong>Área independiente del scanner antiguo.</strong>
+        Este inventario guarda archivos y trabajos en sus propias tablas; no escribe
+        en <code>photos_scan</code> ni <code>photos_scan_summary</code>.
+    </div>
+
+    <section class="card mb-4" aria-labelledby="folderHeading">
+        <div class="card-header"><h2 class="h5 mb-0" id="folderHeading">1. Carpeta del servidor</h2></div>
+        <div class="card-body">
+            <p class="small text-muted">
+                La carpeta se elige en el servidor donde se ejecuta Flask. En despliegues remotos,
+                configura las raíces autorizadas del servidor; el selector del navegador no da acceso
+                a las carpetas del ordenador cliente.
+            </p>
+            <div class="row g-3 align-items-end">
+                <div class="col-md-5">
+                    <label class="form-label" for="allowedRoot">Raíz autorizada</label>
+                    <select class="form-select" id="allowedRoot"></select>
+                </div>
+                <div class="col-md-5">
+                    <label class="form-label" for="selectedFolder">Subcarpeta elegida</label>
+                    <input class="form-control" id="selectedFolder" readonly value="Selecciona una raíz">
+                    <input type="hidden" id="relativePath" value="">
+                </div>
+                <div class="col-md-2 d-grid">
+                    <button class="btn btn-outline-primary" type="button" id="browseFoldersBtn">
+                        <i class="bi bi-folder2-open"></i> Examinar
+                    </button>
+                </div>
+            </div>
+            <div class="small text-muted mt-2" id="rootConfigurationHelp">
+                Las raíces disponibles las define el administrador en <code>MULTIMEDIA_ALLOWED_ROOTS</code>.
+            </div>
+        </div>
+    </section>
+
+    <section class="card mb-4" aria-labelledby="analysisHeading">
+        <div class="card-header"><h2 class="h5 mb-0" id="analysisHeading">2. Análisis</h2></div>
+        <div class="card-body">
+            <div class="row g-3">
+                <div class="col-lg-6">
+                    <div class="border rounded p-3 h-100">
+                        <div class="form-check">
+                            <input class="form-check-input" type="checkbox" id="forceRehash">
+                            <label class="form-check-label fw-semibold" for="forceRehash">Forzar recálculo SHA-256</label>
+                        </div>
+                        <p class="small text-muted mb-3">Por defecto se reutilizan hashes cuando el archivo no ha cambiado.</p>
+                        <button class="btn btn-primary" type="button" id="startInventoryBtn" disabled>
+                            <i class="bi bi-play-fill"></i> Iniciar inventario
+                        </button>
+                    </div>
+                </div>
+                <div class="col-lg-6">
+                    <div class="border rounded p-3 h-100">
+                        {% if visual_enabled %}
+                        <div class="form-check">
+                            <input class="form-check-input" type="checkbox" id="forceVisual">
+                            <label class="form-check-label fw-semibold" for="forceVisual">Forzar recálculo de pHash/dHash</label>
+                        </div>
+                        <p class="small text-muted mb-3">Analiza imágenes ya inventariadas con los servicios de Fase 2.</p>
+                        <button class="btn btn-outline-primary" type="button" id="startVisualBtn" disabled>
+                            <i class="bi bi-image"></i> Iniciar análisis visual
+                        </button>
+                        {% else %}
+                        <p class="fw-semibold mb-1">Análisis visual no disponible</p>
+                        <p class="small text-muted mb-0">Los servicios de pHash/dHash están deshabilitados en la configuración.</p>
+                        <button class="btn btn-outline-secondary" type="button" disabled>Iniciar análisis visual</button>
+                        {% endif %}
+                    </div>
+                </div>
+            </div>
+            <div class="alert alert-warning mt-3 mb-0 d-none" id="dashboardError" role="alert"></div>
+        </div>
+    </section>
+
+    <section class="card mb-4" aria-labelledby="jobsHeading">
+        <div class="card-header d-flex justify-content-between align-items-center">
+            <h2 class="h5 mb-0" id="jobsHeading">3. Trabajos e historial</h2>
+            <span class="small text-muted" id="pollingStatus">Actualización bajo demanda</span>
+        </div>
+        <div class="card-body">
+            <div id="activeJobProgress" class="mb-3"></div>
+            <div class="table-responsive">
+                <table class="table table-sm align-middle mb-0">
+                    <thead><tr><th>Tipo</th><th>Estado</th><th>Progreso</th><th>Tiempo</th><th>Error</th><th></th></tr></thead>
+                    <tbody id="jobHistory">
+                        <tr><td colspan="6" class="text-muted">Selecciona una carpeta para consultar los trabajos.</td></tr>
+                    </tbody>
+                </table>
+            </div>
+        </div>
+    </section>
+
+    <section class="card mb-4" aria-labelledby="summaryHeading">
+        <div class="card-header d-flex flex-wrap justify-content-between align-items-center gap-2">
+            <h2 class="h5 mb-0" id="summaryHeading">4. Resumen del inventario</h2>
+            <button type="button" class="btn btn-sm btn-outline-secondary" id="refreshResultsBtn" disabled>Actualizar resultados</button>
+        </div>
+        <div class="card-body">
+            <div class="row g-3 mb-4" id="inventoryStats">
+                <div class="col-6 col-lg-3"><div class="border rounded p-3"><span class="small text-muted">Archivos</span><div class="fs-4" data-stat="total_files">—</div></div></div>
+                <div class="col-6 col-lg-3"><div class="border rounded p-3"><span class="small text-muted">Imágenes con hashes visuales</span><div class="fs-4" data-stat="visual_hashes_calculated">—</div></div></div>
+                <div class="col-6 col-lg-3"><div class="border rounded p-3"><span class="small text-muted">Pendientes visuales</span><div class="fs-4" data-stat="visual_pending">—</div></div></div>
+                <div class="col-6 col-lg-3"><div class="border rounded p-3"><span class="small text-muted">Errores</span><div class="fs-4" data-stat="files_with_errors">—</div></div></div>
+            </div>
+            <h3 class="h6">Recuento por tipo</h3>
+            <div id="typeCounts" class="d-flex flex-wrap gap-2 mb-4"><span class="text-muted">Sin datos</span></div>
+            <h3 class="h6">Últimos archivos inventariados</h3>
+            <div class="table-responsive">
+                <table class="table table-sm align-middle">
+                    <thead><tr><th>Archivo</th><th>Tipo</th><th>Estado</th><th>Análisis visual</th><th>Tamaño</th></tr></thead>
+                    <tbody id="recentFiles"><tr><td colspan="5" class="text-muted">Sin datos.</td></tr></tbody>
+                </table>
+            </div>
+        </div>
+    </section>
+
+    <section class="card mb-4" aria-labelledby="filesHeading">
+        <div class="card-header"><h2 class="h5 mb-0" id="filesHeading">5. Archivos inventariados</h2></div>
+        <div class="card-body">
+            <div class="table-responsive">
+                <table class="table table-sm align-middle">
+                    <thead><tr><th>Archivo</th><th>Tipo</th><th>Estado</th><th>SHA-256</th><th>Estado visual</th><th>pHash</th><th>dHash</th></tr></thead>
+                    <tbody id="inventoryFiles"><tr><td colspan="7" class="text-muted">Sin datos.</td></tr></tbody>
+                </table>
+            </div>
+            <div class="d-flex justify-content-between align-items-center">
+                <button class="btn btn-sm btn-outline-secondary" id="previousPageBtn" type="button" disabled>Anterior</button>
+                <span class="small text-muted" id="filePageStatus">Página 1</span>
+                <button class="btn btn-sm btn-outline-secondary" id="nextPageBtn" type="button" disabled>Siguiente</button>
+            </div>
+        </div>
+    </section>
+
+    <section class="card mb-4" aria-labelledby="resultsHeading">
+        <div class="card-header"><h2 class="h5 mb-0" id="resultsHeading">6. Duplicados y similitud visual</h2></div>
+        <div class="card-body">
+            <h3 class="h6">Duplicados exactos (SHA-256)</h3>
+            <div id="exactDuplicates" class="mb-4"><p class="text-muted">Actualiza los resultados para consultar.</p></div>
+            {% if visual_enabled %}
+            <h3 class="h6">Imágenes similares</h3>
+            <div class="row g-2 align-items-end mb-3">
+                <div class="col-sm-5 col-md-3">
+                    <label class="form-label" for="similarityLevel">Umbral</label>
+                    <select class="form-select form-select-sm" id="similarityLevel">
+                        <option value="moderate">Moderada</option>
+                        <option value="high">Alta</option>
+                        <option value="very_high">Muy alta</option>
+                    </select>
+                </div>
+            </div>
+            <div id="visualGroups"><p class="text-muted">Actualiza los resultados para consultar.</p></div>
+            {% endif %}
+        </div>
+    </section>
+</div>
+
+<div class="modal fade" id="inventoryFolderModal" tabindex="-1" aria-labelledby="folderModalTitle" aria-hidden="true">
+    <div class="modal-dialog modal-lg modal-dialog-scrollable">
+        <div class="modal-content">
+            <div class="modal-header">
+                <h2 class="modal-title h5" id="folderModalTitle">Seleccionar carpeta del servidor</h2>
+                <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Cerrar"></button>
+            </div>
+            <div class="modal-body">
+                <div class="d-flex gap-2 align-items-center mb-3">
+                    <button class="btn btn-sm btn-outline-secondary" id="folderParentBtn" type="button">Subir</button>
+                    <span class="small text-muted" id="folderCurrentPath"></span>
+                </div>
+                <div class="list-group" id="folderDirectoryList"></div>
+            </div>
+            <div class="modal-footer">
+                <button class="btn btn-secondary" type="button" data-bs-dismiss="modal">Cancelar</button>
+                <button class="btn btn-primary" type="button" id="selectCurrentFolderBtn">Usar esta carpeta</button>
+            </div>
+        </div>
+    </div>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script src="{{ url_for('static', filename='js/multimedia_inventory.js') }}"></script>
+{% endblock %}
