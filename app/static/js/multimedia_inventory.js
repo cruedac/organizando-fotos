@@ -399,6 +399,7 @@ document.addEventListener('DOMContentLoaded', function () {
             polling = false;
             document.getElementById('pollingStatus').textContent = 'Actualización detenida';
             await refreshResults();
+            window.dispatchEvent(new Event('multimedia-inventory-results-changed'));
         }
         return hasActiveJob;
     }
@@ -553,7 +554,8 @@ document.addEventListener('DOMContentLoaded', function () {
         const isVisual = type === 'visual';
         const payload = {
             root_id: activeRoot.id,
-            relative_path: relativePathInput.value
+            relative_path: relativePathInput.value,
+            generation: activeSource.generation
         };
         if (isVisual) payload.force_reanalysis = document.getElementById('forceVisual').checked;
         else payload.force_rehash = document.getElementById('forceRehash').checked;
@@ -591,6 +593,7 @@ document.addEventListener('DOMContentLoaded', function () {
     }
 
     sourceSelector.addEventListener('change', function () {
+        document.getElementById('forceRehash').checked = false;
         const source = analysisSources.find(function (item) {
             return String(item.folder_id) === sourceSelector.value;
         });
@@ -612,16 +615,16 @@ document.addEventListener('DOMContentLoaded', function () {
         });
         if (!source) {
             loadSources(false).then(function () {
-                selectAnalysisSource(detail.folder_id);
+                selectAnalysisSource(detail.folder_id, detail.force_rehash);
             }).catch(function (error) {
                 showError(error.message);
             });
             return;
         }
-        selectAnalysisSource(detail.folder_id);
+        selectAnalysisSource(detail.folder_id, detail.force_rehash);
     });
 
-    function selectAnalysisSource(folderId) {
+    function selectAnalysisSource(folderId, forceRehash) {
         const source = analysisSources.find(function (item) {
             return item.folder_id === folderId;
         });
@@ -632,6 +635,9 @@ document.addEventListener('DOMContentLoaded', function () {
             return;
         }
         sourceSelector.value = String(source.folder_id);
+        if (typeof forceRehash === 'boolean') {
+            document.getElementById('forceRehash').checked = forceRehash;
+        }
         clearError();
         setAnalysisSource(source);
     }

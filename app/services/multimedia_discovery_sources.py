@@ -3,12 +3,14 @@ from __future__ import annotations
 
 import os
 
-from sqlalchemy import func
+from sqlalchemy import and_, case, func
 
+from app import db
 from app.models.multimedia import (
     MultimediaDiscoveryJob,
     MultimediaDiscoveredFile,
     MultimediaFolder,
+    MultimediaFile,
     MultimediaRoot,
 )
 
@@ -305,3 +307,83 @@ def find_discovery_source_for_path(path: str) -> dict:
         source['generation'],
         source['folder_id'],
     )
+
+
+def inventory_selection(path: str) -> dict:
+    """Resolve the selected scope and its inventory counters from SQLite."""
+    from app.services.multimedia_folder_discovery import (
+        _normalize_configured_path,
+        registered_roots_for_path,
+    )
+    from app.services.multimedia_indexer import _media_extensions, valid_sha256_condition
+
+    path = _normalize_configured_path(path)
+    roots = registered_roots_for_path(path)
+    root, relative_path = roots[0] if roots else (None, '')
+    source = None
+    for candidate, relative in roots:
+        try:
+            source = get_discovery_source(candidate.id, relative)
+        except DiscoverySourceError:
+            continue
+        root, relative_path = candidate, relative
+        break
+
+    candidate_job = None
+    if root and root.candidate_generation is not None:
+        candidate_job = MultimediaDiscoveryJob.query.filter_by(
+            root_id=root.id, generation=root.candidate_generation,
+        ).order_by(MultimediaDiscoveryJob.id.desc()).first()
+    result = {
+        'path': path,
+        'registered_root_id': root.id if root else None,
+        'registered_root_label': root.label if root else None,
+        'relative_path': relative_path,
+        'active': None,
+        'candidate': ({
+            'id': candidate_job.id,
+            'status': candidate_job.status,
+            'errors': candidate_job.folders_with_errors,
+            'resumable': candidate_job.status in (
+                'interrupted', 'failed', 'completed_with_errors', 'stopped', 'cancelled',
+            ),
+        } if candidate_job else None),
+    }
+    if source is None:
+        return result
+
+    job = source['job']
+    folder_ids = [folder.id for folder in source['folders']]
+    media = valid = errors = 0
+    valid_hash = and_(
+        valid_sha256_condition(),
+        MultimediaFile.status == 'indexed',
+        MultimediaFile.size_bytes == MultimediaDiscoveredFile.size_bytes,
+        MultimediaFile.mtime_ns == MultimediaDiscoveredFile.mtime_ns,
+    )
+    extensions = tuple(_media_extensions())
+    for offset in range(0, len(folder_ids), 500):
+        counts = db.session.query(
+            func.count(MultimediaDiscoveredFile.id),
+            func.coalesce(func.sum(case((valid_hash, 1), else_=0)), 0),
+            func.coalesce(func.sum(case((MultimediaFile.status == 'error', 1), else_=0)), 0),
+        ).select_from(MultimediaDiscoveredFile).outerjoin(
+            MultimediaFile, MultimediaFile.path == MultimediaDiscoveredFile.path,
+        ).filter(
+            MultimediaDiscoveredFile.folder_id.in_(folder_ids[offset:offset + 500]),
+            MultimediaDiscoveredFile.extension.in_(extensions),
+        ).one()
+        media += counts[0]
+        valid += counts[1]
+        errors += counts[2]
+    result['active'] = {
+        'generation': job.generation,
+        'folder_id': source['folder'].id,
+        'discovered_at': job.finished_at.isoformat() + 'Z' if job.finished_at else None,
+        'include_subfolders': job.include_subfolders,
+        'media_files': media,
+        'valid_sha256': valid,
+        'pending': media - valid - errors,
+        'errors': errors,
+    }
+    return result

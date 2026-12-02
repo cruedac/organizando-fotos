@@ -43,6 +43,19 @@
             <dd class="col-sm-9">{{ job.checkpoint_at or 'No disponible' }}</dd>
             <dt class="col-sm-3">PID del worker</dt>
             <dd class="col-sm-9">{{ job.worker_pid or 'No disponible' }}</dd>
+            <dt class="col-sm-3">Inicio de SHA-256</dt>
+            <dd class="col-sm-9">
+                {% if job.automatic_sha %}
+                    Automático
+                    {% if job.automatic_sha.job_id %}
+                        · Trabajo #{{ job.automatic_sha.job_id }}
+                        · {{ job.automatic_sha.processed }}/{{ job.automatic_sha.total }}
+                    {% endif %}
+                    {% if job.automatic_sha.error %}· {{ job.automatic_sha.error }}{% endif %}
+                {% else %}
+                    Manual
+                {% endif %}
+            </dd>
         </dl>
     </div>
 </section>

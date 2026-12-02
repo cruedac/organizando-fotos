@@ -21,6 +21,8 @@ def _create_worker_app(database_uri: str) -> Flask:
         SQLALCHEMY_ENGINE_OPTIONS={'connect_args': {'timeout': 30}},
         TESTING=False,
     )
+    if log_dir := os.environ.get('MULTIMEDIA_WORKER_LOG_DIR'):
+        app.config['MULTIMEDIA_WORKER_LOG_DIR'] = log_dir
     db.init_app(app)
     return app
 
@@ -40,7 +42,7 @@ def run_worker(
         last_observed_state = 'trabajo no consultado'
         while time.monotonic() < deadline:
             with app.app_context():
-                job = MultimediaDiscoveryJob.query.get(job_id)
+                job = db.session.get(MultimediaDiscoveryJob, job_id)
                 if job is None:
                     return 1
                 if job.scan_token != scan_token:

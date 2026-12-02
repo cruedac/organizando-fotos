@@ -26,6 +26,7 @@ from app.models.multimedia import (
     MultimediaDuplicateReview,
     MultimediaFile,
     MultimediaIndexJob,
+    MultimediaRoot,
 )
 from app.services.multimedia_operation_lock import (
     acquire_operation_lock,
@@ -563,6 +564,11 @@ def recover_expired_index_jobs() -> int:
     lost_jobs = [
         job for job in query.all()
         if job.id not in active_worker_ids
+        and not (
+            job.automatic_discovery_job_id is not None
+            and job.status == 'pending'
+            and job.lease_expires_at and job.lease_expires_at > now
+        )
     ]
     for job in lost_jobs:
         release_operation_lock(job.scan_token)
@@ -597,6 +603,10 @@ def recover_expired_index_jobs() -> int:
     return recovered
 
 
+class IndexJobConflict(RuntimeError):
+    """An operation lock or an automatic request already exists."""
+
+
 def create_index_job(
     root: Path,
     force_rehash: bool = False,
@@ -605,6 +615,7 @@ def create_index_job(
     discovery_root_id: int,
     discovery_generation: int,
     discovery_folder_id: int,
+    automatic_discovery_job_id: Optional[int] = None,
 ) -> MultimediaIndexJob:
     _validate_discovery_manifest(
         root,
@@ -621,6 +632,7 @@ def create_index_job(
         status='pending',
         scan_token=str(uuid.uuid4()),
         force_rehash=force_rehash,
+        automatic_discovery_job_id=automatic_discovery_job_id,
         discovery_root_id=discovery_root_id,
         discovery_generation=discovery_generation,
         discovery_folder_id=discovery_folder_id,
@@ -635,10 +647,18 @@ def create_index_job(
             job.id,
             job.scan_token,
         )
+        if automatic_discovery_job_id is not None:
+            db.session.flush()
+            active_generation = db.session.query(MultimediaRoot.active_generation).filter_by(
+                id=discovery_root_id,
+            ).scalar()
+            if active_generation != discovery_generation:
+                db.session.rollback()
+                raise DiscoveryManifestError('La generación del descubrimiento ya no está activa.')
         db.session.commit()
     except IntegrityError:
         db.session.rollback()
-        raise RuntimeError('Ya hay una indexación activa para esta carpeta.')
+        raise IndexJobConflict('Ya hay una operación activa para el inventario.')
     return job
 
 
@@ -711,7 +731,7 @@ def resume_index_job(
         )
     except IntegrityError:
         db.session.rollback()
-        raise RuntimeError('Ya hay una indexación activa para esta carpeta.')
+        raise IndexJobConflict('Ya hay una operación activa para el inventario.')
     return job
 
 
@@ -770,7 +790,7 @@ def _index_file(
     media_type: str,
     scan_token: str,
     heartbeat: Callable[[], None],
-    force_rehash: bool = False,
+    verification_job_id: Optional[int] = None,
     manifest_record: Optional[MultimediaDiscoveredFile] = None,
 ) -> str:
     """Hash a manifested file; size and mtime are change indicators, not proof."""
@@ -789,8 +809,10 @@ def _index_file(
     )
     if (
         existing
-        and not force_rehash
-        and snapshot_matches
+        and (
+            existing.last_verified_job_id == verification_job_id
+            if verification_job_id is not None else snapshot_matches
+        )
         and existing.status == 'indexed'
         and existing.size_bytes == initial_stat.st_size
         and existing.mtime_ns == initial_stat.st_mtime_ns
@@ -848,6 +870,7 @@ def _index_file(
         )
     )
     if identity_changed:
+        existing.last_verified_job_id = None
         MultimediaDuplicateReview.query.filter_by(file_id=existing.id).delete(
             synchronize_session=False
         )
@@ -870,6 +893,8 @@ def _index_file(
     existing.indexed_at = now
     existing.last_seen_at = now
     existing.last_seen_token = scan_token
+    if verification_job_id is not None:
+        existing.last_verified_job_id = verification_job_id
     existing.status = 'indexed'
     existing.error_message = None
     return 'processed'
@@ -880,6 +905,7 @@ def _mark_missing(
     scan_token: str,
     allowed_directories: Optional[Iterable[str]] = None,
     allowed_extensions: Optional[Iterable[str]] = None,
+    confirmed_at: Optional[datetime] = None,
 ) -> None:
     extension_filter = (
         tuple(set(allowed_extensions))
@@ -890,6 +916,8 @@ def _mark_missing(
         MultimediaFile.last_seen_token.is_(None),
         MultimediaFile.last_seen_token != scan_token
     )
+    if confirmed_at is not None:
+        unseen = and_(unseen, MultimediaFile.last_seen_at <= confirmed_at)
     if allowed_directories is not None:
         paths = list(dict.fromkeys(allowed_directories))
         for offset in range(0, len(paths), 500):
@@ -963,7 +991,7 @@ def run_index_job(app, job_id: int) -> None:
         job = MultimediaIndexJob.query.get(job_id)
         root = Path(job.root_path)
         scan_token = job.scan_token
-        force_rehash = job.force_rehash
+        verification_job_id = job.id if job.force_rehash else None
         job.worker_pid = os.getpid()
         job.phase = 'preparing'
         job.current_item = None
@@ -1056,7 +1084,7 @@ def run_index_job(app, job_id: int) -> None:
                         media_type,
                         scan_token,
                         lambda: renew_if_needed(force=True),
-                        force_rehash=force_rehash,
+                        verification_job_id=verification_job_id,
                         manifest_record=discovered_file,
                     )
                     if result == 'skipped':
@@ -1159,7 +1187,8 @@ def run_index_job(app, job_id: int) -> None:
             db.session.commit()
             record_worker_event('inventory', job_id, 'phase', 'finalizing')
             if (
-                current_job.files_with_errors == 0
+                source['root'].active_generation == current_job.discovery_generation
+                and current_job.files_with_errors == 0
                 and current_job.files_processed + current_job.files_skipped
                 == current_job.files_found
             ):
@@ -1168,6 +1197,7 @@ def run_index_job(app, job_id: int) -> None:
                     scan_token,
                     allowed_directories=source['paths'],
                     allowed_extensions=media_extensions,
+                    confirmed_at=source['job'].finished_at,
                 )
 
             current_job = require_lease()
@@ -1312,6 +1342,9 @@ def start_index_thread(app, job_id: int) -> None:
         finally:
             with _worker_registry_lock:
                 _active_worker_ids.discard(job_id)
+        from app.services.multimedia_automatic_sha import recover_automatic_sha
+        with app.app_context():
+            recover_automatic_sha(app)
 
     worker = threading.Thread(
         target=run_registered_worker,

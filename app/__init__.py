@@ -72,6 +72,10 @@ def create_app(config_class=Config):
     from migrations.add_multimedia_active_generations import (
         upgrade as upgrade_multimedia_active_generations,
     )
+    from migrations.add_multimedia_verification import (
+        upgrade as upgrade_multimedia_verification,
+    )
+    from migrations.add_multimedia_automatic_sha import upgrade as upgrade_multimedia_automatic_sha
     from migrations.add_analysis_discovery_source import (
         upgrade as upgrade_analysis_discovery_source,
     )
@@ -89,6 +93,8 @@ def create_app(config_class=Config):
         upgrade_multimedia_discovery_controls(db.engine)
         upgrade_multimedia_discovery_subfolders(db.engine)
         upgrade_multimedia_active_generations(db.engine)
+        upgrade_multimedia_verification(db.engine)
+        upgrade_multimedia_automatic_sha(db.engine)
         upgrade_analysis_discovery_source(db.engine)
         upgrade_multimedia_worker_monitoring(db.engine)
         db.create_all()
@@ -108,5 +114,8 @@ def create_app(config_class=Config):
     from .models.database import FileType, init_existing_tables
     FileType.init_db(app)
     init_existing_tables(app)
+    from app.services.multimedia_automatic_sha import recover_automatic_sha
+    with app.app_context():
+        recover_automatic_sha(app)
 
     return app

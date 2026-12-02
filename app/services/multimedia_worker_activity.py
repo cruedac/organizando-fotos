@@ -6,14 +6,24 @@ import logging
 import os
 import threading
 from datetime import datetime
+from hashlib import sha256
 from pathlib import Path
 
 from flask import current_app, has_app_context
+
+from app import db
 
 logger = logging.getLogger(__name__)
 _activity_lock = threading.Lock()
 MAX_ACTIVITY_BYTES = 512 * 1024
 MAX_ACTIVITY_EVENTS = 300
+
+
+def worker_activity_directory(app) -> Path:
+    configured = app.config.get('MULTIMEDIA_WORKER_LOG_DIR')
+    return Path(configured).resolve() if configured else (
+        Path(app.instance_path).parent / 'logs' / 'multimedia-workers'
+    )
 
 
 def _activity_path(job_type: str, job_id: int) -> Path:
@@ -22,10 +32,13 @@ def _activity_path(job_type: str, job_id: int) -> Path:
     if type(job_id) is not int or job_id < 1:
         raise ValueError('Identificador de trabajo no válido.')
     if has_app_context():
-        configured_dir = current_app.config.get('MULTIMEDIA_WORKER_LOG_DIR')
-        log_dir = Path(configured_dir) if configured_dir else (
-            Path(current_app.instance_path).parent / 'logs' / 'multimedia-workers'
-        )
+        database = db.engine.url.database
+        if database and database != ':memory:':
+            identity = os.path.normcase(os.path.abspath(database))
+        else:
+            identity = str(id(current_app._get_current_object()))
+        namespace = sha256(identity.encode('utf-8')).hexdigest()[:24]
+        log_dir = worker_activity_directory(current_app) / namespace
     else:
         log_dir = Path(__file__).resolve().parents[2] / 'logs' / 'multimedia-workers'
     return log_dir / '{}-{}.jsonl'.format(job_type, job_id)
@@ -78,14 +91,16 @@ def record_worker_event(
         return False
 
 
-def get_worker_events(job_type: str, job_id: int, limit: int = 20) -> list:
+def get_worker_events(
+    job_type: str, job_id: int, limit: int = 20, *, since: datetime | None = None,
+) -> list:
     if type(limit) is not int or not 1 <= limit <= MAX_ACTIVITY_EVENTS:
         raise ValueError('El límite de eventos está fuera del rango permitido.')
     path = _activity_path(job_type, job_id)
     try:
         if not path.exists():
             return []
-        lines = path.read_text(encoding='utf-8').splitlines()[-limit:]
+        lines = path.read_text(encoding='utf-8').splitlines()
     except OSError:
         logger.exception(
             'No se pudo leer actividad de worker %s/%s desde %s',
@@ -95,12 +110,19 @@ def get_worker_events(job_type: str, job_id: int, limit: int = 20) -> list:
         )
         return []
     events = []
-    for line in lines:
+    cutoff = since.isoformat(timespec='microseconds') + 'Z' if since else None
+    for line in reversed(lines):
         try:
             event = json.loads(line)
         except json.JSONDecodeError:
             logger.warning('Línea de actividad inválida en %s', path)
             continue
-        if isinstance(event, dict):
-            events.append(event)
-    return events
+        if not isinstance(event, dict):
+            continue
+        timestamp = event.get('timestamp')
+        if cutoff and (not isinstance(timestamp, str) or timestamp < cutoff):
+            continue
+        events.append(event)
+        if len(events) == limit:
+            break
+    return list(reversed(events))

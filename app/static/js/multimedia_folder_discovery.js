@@ -10,6 +10,7 @@ document.addEventListener('DOMContentLoaded', function () {
         jobDetail: panel.dataset.jobDetailUrl,
         activity: panel.dataset.activityUrl,
         resume: panel.dataset.resumeUrl,
+        shaResume: panel.dataset.shaResumeUrl,
         stop: panel.dataset.stopUrl,
         reset: panel.dataset.resetUrl,
         drives: panel.dataset.drivesUrl,
@@ -22,6 +23,10 @@ document.addEventListener('DOMContentLoaded', function () {
     const rootsTable = document.getElementById('discoveryRoots');
     const statusBox = document.getElementById('discoveryStatus');
     const startButton = document.getElementById('startDiscoveryBtn');
+    const reuseButton = document.getElementById('reuseInventoryBtn');
+    const verifyButton = document.getElementById('verifyInventoryBtn');
+    const shaModeInput = document.getElementById('discoveryShaMode');
+    const selectionStatus = document.getElementById('inventorySelectionStatus');
     const registerButton = document.getElementById('registerDiscoveryRootBtn');
     const stopButton = document.getElementById('stopDiscoveryBtn');
     const resumeButton = document.getElementById('resumeDiscoveryBtn');
@@ -38,6 +43,8 @@ document.addEventListener('DOMContentLoaded', function () {
     );
     let roots = [];
     let selectedRootId = null;
+    let selection = null;
+    let selectionTimer = null;
     let currentBrowserPath = '';
     let pollTimer = null;
     let activeJobRunning = false;
@@ -100,6 +107,68 @@ document.addEventListener('DOMContentLoaded', function () {
         }
     }
 
+    function readSelection(path) {
+        return requestJson(urls.selectFolder, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ path: path })
+        });
+    }
+
+    function updateOperationButtons() {
+        const active = selection && selection.active;
+        const candidate = selection && selection.candidate;
+        const canStart = selectedRootId && !registrationDirty &&
+            !activeJobRunning && !candidate;
+        startButton.disabled = !canStart;
+        startButton.textContent = active ? 'Actualizar inventario' : 'Descubrir';
+        reuseButton.disabled = !active;
+        verifyButton.hidden = !active;
+        verifyButton.disabled = !canStart || !active;
+        registerButton.disabled = registerInProgress || Boolean(active && selection.relative_path);
+    }
+
+    function showSelection(result) {
+        selection = result;
+        const active = result && result.active;
+        const candidate = result && result.candidate;
+        let message = '';
+        if (active) {
+            message = 'Último descubrimiento: ' +
+                (active.discovered_at ? new Date(active.discovered_at).toLocaleString() : 'sin fecha') +
+                ' · generación ' + active.generation + ' · ' + active.media_files +
+                ' archivos multimedia · ' + active.valid_sha256 + ' SHA válidos · ' +
+                active.pending + ' pendientes · ' + active.errors + ' errores.';
+            if (!active.include_subfolders) message += ' Solo archivos directos.';
+            message += ' Reutilizar usa estos datos guardados, sin actualizar ni verificar en tiempo real.';
+        } else if (result) {
+            message = 'La selección no tiene un manifiesto activo válido.';
+        }
+        if (result && result.relative_path) {
+            message += ' El nuevo descubrimiento recorrerá toda la raíz registrada.';
+        }
+        if (candidate) {
+            message += ' Candidato #' + candidate.id + ' · ' + statusLabel(candidate.status) +
+                ' · ' + candidate.errors + ' carpetas con errores.' +
+                (candidate.resumable ? ' Puedes reanudarlo.' : '');
+        }
+        selectionStatus.textContent = message;
+        updateOperationButtons();
+    }
+
+    async function refreshSelection() {
+        const path = pathInput.value.trim();
+        if (!path) return;
+        const result = await readSelection(path);
+        if (path === pathInput.value.trim()) showSelection(result);
+    }
+
+    function selectShaSource(folderId, forceRehash) {
+        window.dispatchEvent(new CustomEvent('multimedia-analysis-source-select', {
+            detail: { folder_id: folderId, force_rehash: forceRehash }
+        }));
+    }
+
     function clearSelectedJob(message) {
         activeJobId = null;
         activeJobRunning = false;
@@ -110,44 +179,18 @@ document.addEventListener('DOMContentLoaded', function () {
         resumeButton.disabled = true;
     }
 
-    async function selectRegisteredRoot(root, relativePath, allowDiscovery) {
+    async function selectRegisteredRoot(root, relativePath, result) {
         setSelectedRoot(root, relativePath);
-        if (!allowDiscovery) {
-            selectedRootId = null;
-            labelInput.value = '';
-            includeSubfoldersInput.checked = true;
-        }
-        if (root.latest_job_id) {
-            await loadJob(root.latest_job_id);
+        clearSelectedJob('Todavía no hay un descubrimiento para esta carpeta.');
+        if (result) showSelection(result);
+        else await refreshSelection();
+        const jobId = selection && selection.candidate
+            ? selection.candidate.id : root.latest_job_id;
+        if (jobId) {
+            await loadJob(jobId);
         } else {
-            clearSelectedJob(
-                'Todavía no hay un descubrimiento para esta carpeta.'
-            );
-            startButton.disabled = !allowDiscovery;
+            updateOperationButtons();
         }
-        if (!allowDiscovery) startButton.disabled = true;
-    }
-
-    async function selectRootForAnalysis(root) {
-        await selectRegisteredRoot(root, '', true);
-        const result = await requestJson(
-            panel.dataset.analysisSourcesUrl
-        );
-        const source = result.sources.find(function (item) {
-            return item.root_id === root.id && item.relative_path === '';
-        });
-        window.dispatchEvent(new CustomEvent(
-            'multimedia-analysis-source-select',
-            {
-                detail: source
-                    ? { folder_id: source.folder_id }
-                    : {
-                        message: 'El descubrimiento de «' + root.label +
-                            '» no está completado y validado. No se puede ' +
-                            'usar como origen de análisis.'
-                    }
-            }
-        ));
     }
 
     function addActionButton(cell, text, callback) {
@@ -239,7 +282,7 @@ document.addEventListener('DOMContentLoaded', function () {
                 : '—';
             const actions = row.insertCell();
             addActionButton(actions, 'Seleccionar', function () {
-                selectRootForAnalysis(root).catch(showError);
+                selectRegisteredRoot(root, '').catch(showError);
             });
             const jobs = root.jobs && root.jobs.length
                 ? root.jobs
@@ -367,6 +410,44 @@ document.addEventListener('DOMContentLoaded', function () {
         fill.style.width = job.percent + '%';
         progress.appendChild(fill);
         statusBox.append(title, progress);
+        const sha = job.automatic_sha;
+        if (sha) {
+            const shaStatus = document.createElement('p');
+            shaStatus.className = 'small mt-2 mb-1';
+            const status = {
+                waiting: 'En espera de un manifiesto activo y un worker disponible',
+                paused: 'En espera de que se complete el descubrimiento'
+            }[sha.status] || statusLabel(sha.status);
+            shaStatus.textContent = 'SHA-256 automático · ' + status +
+                (sha.job_id ? ' · trabajo #' + sha.job_id + ' · ' + sha.processed + '/' + sha.total : '') +
+                (sha.error ? ' · ' + sha.error : '');
+            statusBox.appendChild(shaStatus);
+            if (sha.job_id && ['failed', 'interrupted'].includes(sha.status)) {
+                const button = addActionButton(statusBox, 'Reanudar SHA-256', function () {
+                    button.disabled = true;
+                    requestJson(jobUrl(urls.shaResume, sha.job_id), { method: 'POST' })
+                        .then(() => loadJob(job.id)).catch(showError);
+                });
+            } else if (sha.error && sha.folder_id) {
+                addActionButton(statusBox, 'Preparar SHA-256 manual', function () {
+                    selectShaSource(sha.folder_id, Boolean(job.verification_path));
+                });
+            }
+        } else if (job.verification_folder_id) {
+            addActionButton(statusBox, 'Preparar recálculo SHA-256', function () {
+                selectShaSource(job.verification_folder_id, true);
+            });
+        } else if (job.verification_path && job.persisted_status === 'completed') {
+            const warning = document.createElement('p');
+            warning.className = 'small text-warning mt-1';
+            warning.textContent = 'La carpeta que se quería verificar no figura en el nuevo manifiesto.';
+            statusBox.appendChild(warning);
+        } else if (job.persisted_status === 'completed') {
+            const manual = document.createElement('p');
+            manual.className = 'small mt-2 mb-1';
+            manual.textContent = 'SHA-256 · inicio manual desde el panel de análisis.';
+            statusBox.appendChild(manual);
+        }
 
         const workerInfo = document.createElement('div');
         workerInfo.className = 'small text-muted mt-1';
@@ -447,11 +528,10 @@ document.addEventListener('DOMContentLoaded', function () {
             activity.appendChild(empty);
         }
         statusBox.appendChild(activity);
-        startButton.disabled = activeJobRunning || !selectedRootId ||
-            registrationDirty;
+        updateOperationButtons();
         stopButton.disabled = !job.stoppable || stopInProgress;
         resumeButton.disabled = !job.resumable || job.worker_alive === true;
-        if (activeJobRunning) {
+        if (activeJobRunning || (sha && ['waiting', 'pending', 'running'].includes(sha.status))) {
             if (pollTimer) window.clearInterval(pollTimer);
             pollTimer = window.setInterval(function () {
                 if (pollInFlight) return;
@@ -468,16 +548,19 @@ document.addEventListener('DOMContentLoaded', function () {
 
     async function loadJob(jobId) {
         const result = await requestJson(jobUrl(urls.job, jobId));
+        if (result.job.root_id !== selectedRootId) return;
         lastValidJobResponseAt = new Date();
         clearConnectionError();
         showJob(result.job);
         const discoveryState = [
             result.job.id,
             result.job.generation,
-            result.job.status
+            result.job.status,
+            result.job.automatic_sha?.status
         ].join(':');
         if (discoveryState !== lastNotifiedDiscoveryState) {
             lastNotifiedDiscoveryState = discoveryState;
+            await refreshSelection();
             window.dispatchEvent(new CustomEvent(
                 'multimedia-discovery-sources-changed'
             ));
@@ -495,10 +578,10 @@ document.addEventListener('DOMContentLoaded', function () {
             const current = roots.find(function (root) {
                 return root.id === selectedRootId;
             });
-            await selectRegisteredRoot(current || roots[0], '', true);
+            await selectRegisteredRoot(current || roots[0], '');
         } else {
             selectedRootId = null;
-            startButton.disabled = true;
+            showSelection(null);
         }
     }
 
@@ -585,31 +668,25 @@ document.addEventListener('DOMContentLoaded', function () {
         else openFolderBrowser().catch(showError);
     });
     selectBrowserFolderButton.addEventListener('click', function () {
-        requestJson(urls.selectFolder, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ path: currentBrowserPath })
-        }).then(function (result) {
-            pathInput.value = result.path;
-            const root = roots.find(function (item) {
-                return item.id === result.registered_root_id;
-            });
-            if (root) {
-                selectRegisteredRoot(
-                    root,
-                    result.relative_path,
-                    !result.relative_path
-                ).catch(showError);
-            } else {
-                selectedRootId = null;
-                startButton.disabled = true;
-                clearSelectedJob(
-                    'Registra esta carpeta para iniciar su descubrimiento.'
-                );
-            }
+        readSelection(currentBrowserPath).then(function (result) {
             browserModal.hide();
+            return applySelection(result);
         }).catch(showError);
     });
+
+    async function applySelection(result) {
+        pathInput.value = result.path;
+        const root = roots.find(item => item.id === result.registered_root_id);
+        if (root) {
+            await selectRegisteredRoot(root, result.relative_path, result);
+        } else {
+            setSelectedRoot(null, '');
+            labelInput.value = '';
+            includeSubfoldersInput.checked = true;
+            clearSelectedJob('Registra esta carpeta para iniciar su descubrimiento.');
+            showSelection(result);
+        }
+    }
 
     stopButton.addEventListener('click', function () {
         if (!activeJobId || stopInProgress) return;
@@ -685,47 +762,71 @@ document.addEventListener('DOMContentLoaded', function () {
                 const root = roots.find(function (item) {
                     return item.id === result.id;
                 });
-                return selectRegisteredRoot(root, '', true).then(function () {
+                return selectRegisteredRoot(root, '').then(function () {
                     statusBox.textContent = 'Carpeta registrada correctamente.';
                 });
             });
         }).catch(showError).finally(function () {
             registerInProgress = false;
-            registerButton.disabled = false;
+            updateOperationButtons();
         });
     });
 
-    startButton.addEventListener('click', function () {
-        if (!selectedRootId || startButton.disabled) return;
+    function startDiscovery(operation) {
+        startButton.disabled = true;
+        verifyButton.disabled = true;
         requestJson(urls.start, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ root_id: selectedRootId })
+            body: JSON.stringify({
+                root_id: selectedRootId, path: pathInput.value.trim(),
+                operation: operation, sha_mode: shaModeInput.value
+            })
         }).then(function (result) {
             return loadJob(result.job.id);
-        }).catch(showError);
+        }).catch(showError).finally(updateOperationButtons);
+    }
+    startButton.addEventListener('click', () => startDiscovery('update'));
+    verifyButton.addEventListener('click', () => startDiscovery('verify'));
+    reuseButton.addEventListener('click', function () {
+        if (selection && selection.active) selectShaSource(selection.active.folder_id, false);
     });
 
     pathInput.addEventListener('input', function () {
         selectedRootId = null;
         registrationDirty = true;
-        startButton.disabled = true;
+        showSelection(null);
         clearSelectedJob(
             'Registra esta carpeta para iniciar su descubrimiento.'
         );
+        window.clearTimeout(selectionTimer);
+        const path = pathInput.value.trim();
+        if (path) {
+            selectionTimer = window.setTimeout(async function () {
+                try {
+                    const result = await readSelection(path);
+                    if (path === pathInput.value.trim()) await applySelection(result);
+                } catch (error) {
+                    if (path === pathInput.value.trim()) showError(error);
+                }
+            }, 350);
+        }
     });
     labelInput.addEventListener('input', function () {
         if (selectedRootId) {
             registrationDirty = true;
-            startButton.disabled = true;
+            updateOperationButtons();
         }
     });
     includeSubfoldersInput.addEventListener('change', function () {
         if (selectedRootId) {
             registrationDirty = true;
-            startButton.disabled = true;
+            updateOperationButtons();
         }
     });
 
+    window.addEventListener('multimedia-inventory-results-changed', function () {
+        refreshSelection().catch(showError);
+    });
     loadRoots().catch(showError);
 });

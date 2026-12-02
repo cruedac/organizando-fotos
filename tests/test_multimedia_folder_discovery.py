@@ -1,7 +1,9 @@
 import os
+import subprocess
 import tempfile
 import time
 import unittest
+from datetime import datetime, timedelta
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from unittest.mock import patch
@@ -20,6 +22,7 @@ from app.models.multimedia import (
     MultimediaOperationLock,
     MultimediaRoot,
 )
+from app.services.multimedia_automatic_sha import automatic_sha_job, recover_automatic_sha
 from app.services.multimedia_folder_discovery import (
     _normalize_configured_path,
     _persist_discovered_file_batch,
@@ -40,6 +43,13 @@ from app.services.multimedia_discovery_sources import (
 )
 from app.services.multimedia_exclusions import is_excluded_directory, is_excluded_file
 from app.services.multimedia_inventory_reset import clear_multimedia_inventory
+from app.services.multimedia_indexer import run_index_job
+from app.services.multimedia_folder_worker import _create_worker_app
+from app.services.multimedia_worker_activity import (
+    get_worker_events,
+    record_worker_event,
+    worker_activity_directory,
+)
 from config import Config
 from migrations.add_multimedia_folders import downgrade, upgrade
 from migrations.add_multimedia_discovery_controls import (
@@ -114,6 +124,147 @@ class MultimediaFolderDiscoveryTestCase(unittest.TestCase):
         run_discovery_job(self.app, job_id)
         with self.app.app_context():
             return MultimediaDiscoveryJob.query.get(job_id)
+
+    def request_sha_after_discovery(self, *, operation='update', automatic=True):
+        root_id = self.register_root()
+        payload = {'root_id': root_id, 'path': str(self.nested), 'operation': operation}
+        if automatic:
+            payload['sha_mode'] = 'automatic'
+        with patch('app.routes.photos.start_discovery_process'):
+            response = self.client.post('/photos/api/inventory/discovery/jobs', json=payload)
+        self.assertEqual(response.status_code, 202)
+        return response.get_json()['job']
+
+    def test_manual_sha_is_default_and_not_dispatched(self):
+        discovery = self.request_sha_after_discovery(automatic=False)
+        self.assertEqual(discovery['sha_mode'], 'manual')
+        run_discovery_job(self.app, discovery['id'])
+        with self.app.app_context():
+            recover_automatic_sha(self.app)
+            self.assertEqual(MultimediaIndexJob.query.count(), 0)
+
+    def test_stopped_automatic_discovery_retains_mode_and_waits_for_resume(self):
+        discovery = self.request_sha_after_discovery()
+        job_id = discovery['id']
+        with self.app.app_context():
+            stop_discovery_job(job_id, grace_seconds=0)
+            recover_automatic_sha(self.app)
+            self.assertIsNone(automatic_sha_job(job_id))
+            self.assertEqual(Path(resume_discovery_job(job_id).automatic_sha_path), self.nested)
+        run_discovery_job(self.app, job_id)
+        with self.app.app_context(), patch('app.services.multimedia_automatic_sha.start_index_thread') as start:
+            recover_automatic_sha(self.app)
+            start.assert_called_once_with(self.app, automatic_sha_job(job_id).id)
+
+    def test_failed_automatic_discovery_does_not_dispatch(self):
+        discovery = self.request_sha_after_discovery()
+        with patch('app.services.multimedia_folder_discovery.os.scandir', side_effect=PermissionError('unavailable')):
+            run_discovery_job(self.app, discovery['id'])
+        with self.app.app_context():
+            self.assertEqual(db.session.get(MultimediaDiscoveryJob, discovery['id']).status, 'completed_with_errors')
+            recover_automatic_sha(self.app)
+            self.assertIsNone(automatic_sha_job(discovery['id']))
+
+    def test_startup_recovers_automatic_verification_without_duplicate_sha_jobs(self):
+        discovery = self.request_sha_after_discovery(operation='verify')
+        job_id = discovery['id']
+        run_discovery_job(self.app, job_id)
+        with self.app.app_context():
+            self.assertIsNone(automatic_sha_job(job_id))
+        startup_config = type('RestartConfig', (), dict(self.app.config))
+        with patch('app.services.multimedia_automatic_sha.start_index_thread') as start:
+            restarted = create_app(startup_config)
+            try:
+                with restarted.app_context():
+                    sha = automatic_sha_job(job_id)
+                    start.assert_called_once_with(restarted, sha.id)
+                    self.assertTrue(sha.force_rehash)
+                    self.assertEqual(Path(sha.root_path), self.nested)
+                    self.assertEqual(sha.discovery_generation, discovery['generation'])
+                    recover_automatic_sha(restarted)
+                    self.assertEqual(MultimediaIndexJob.query.count(), 1)
+            finally:
+                with restarted.app_context():
+                    db.engine.dispose()
+
+    def test_restart_recovers_an_already_created_sha_before_worker_start(self):
+        discovery = self.request_sha_after_discovery()
+        job_id = discovery['id']
+        run_discovery_job(self.app, job_id)
+        with self.app.app_context(), patch('app.services.multimedia_automatic_sha.start_index_thread'):
+            recover_automatic_sha(self.app)
+            sha = automatic_sha_job(job_id)
+            sha_id = sha.id
+            sha.lease_expires_at = datetime.utcnow() - timedelta(seconds=1)
+            db.session.commit()
+        startup_config = type('RestartConfig', (), dict(self.app.config))
+        with patch('app.services.multimedia_automatic_sha.start_index_thread') as start:
+            restarted = create_app(startup_config)
+            try:
+                start.assert_called_once_with(restarted, sha_id)
+                with restarted.app_context():
+                    self.assertEqual(MultimediaIndexJob.query.count(), 1)
+                    self.assertEqual(automatic_sha_job(job_id).status, 'pending')
+            finally:
+                with restarted.app_context():
+                    db.engine.dispose()
+
+    def test_automatic_sha_waits_for_existing_inventory_lock(self):
+        first = self.request_sha_after_discovery()
+        second_root_id = self.register_root(1)
+        with self.app.app_context():
+            path = _normalize_configured_path(str(self.root_two))
+            second_id = create_discovery_job(second_root_id, automatic_sha_path=path).id
+        run_discovery_job(self.app, first['id'])
+        run_discovery_job(self.app, second_id)
+        with patch('app.services.multimedia_automatic_sha.start_index_thread'):
+            with self.app.app_context():
+                recover_automatic_sha(self.app)
+                first_sha_id = automatic_sha_job(first['id']).id
+                self.assertIsNone(automatic_sha_job(second_id))
+                self.assertIsNone(db.session.get(MultimediaDiscoveryJob, second_id).automatic_sha_error)
+            run_index_job(self.app, first_sha_id)
+            with self.app.app_context():
+                recover_automatic_sha(self.app)
+                self.assertIsNotNone(automatic_sha_job(second_id))
+                self.assertEqual(MultimediaIndexJob.query.count(), 2)
+
+    def test_automatic_sha_launch_failure_preserves_discovery_and_existing_job(self):
+        discovery = self.request_sha_after_discovery()
+        job_id = discovery['id']
+        run_discovery_job(self.app, job_id)
+        with self.app.app_context():
+            with patch('app.services.multimedia_automatic_sha.start_index_thread',
+                       side_effect=RuntimeError('worker start failed')):
+                recover_automatic_sha(self.app)
+            root = db.session.get(MultimediaRoot, discovery['root_id'])
+            job = db.session.get(MultimediaDiscoveryJob, job_id)
+            self.assertEqual(root.active_generation, job.generation)
+            self.assertEqual(job.status, 'completed')
+            self.assertIn('worker start failed', job.automatic_sha_error)
+            sha = automatic_sha_job(job_id)
+            self.assertEqual(sha.status, 'interrupted')
+            self.assertIsNone(sha.active_lock)
+            self.assertEqual(MultimediaOperationLock.query.count(), 0)
+            recover_automatic_sha(self.app)
+            self.assertEqual(MultimediaIndexJob.query.count(), 1)
+
+    def test_discovery_worker_dispatches_automatic_sha_without_browser(self):
+        root_id = self.register_root()
+        with self.app.app_context():
+            path = _normalize_configured_path(str(self.nested))
+            job_id = create_discovery_job(root_id, automatic_sha_path=path).id
+            start_discovery_process(self.app, job_id)
+        deadline = time.monotonic() + 30
+        outcome = None
+        while time.monotonic() < deadline:
+            with self.app.app_context():
+                sha = automatic_sha_job(job_id)
+                if sha is not None and sha.status in ('completed', 'completed_with_errors', 'failed'):
+                    outcome = (sha.status, sha.files_found, sha.force_rehash)
+                    break
+            time.sleep(0.05)
+        self.assertEqual(outcome, ('completed', 1, False))
 
     def test_discovers_multiple_registered_roots_independently(self):
         first_id = self.register_root(0)
@@ -1273,21 +1424,48 @@ class MultimediaFolderDiscoveryTestCase(unittest.TestCase):
                 relative_path='',
             ).one()
             self.assertEqual(folder.discovery_status, 'completed')
+            self.assertIn('folder_started', [
+                event['event'] for event in get_worker_events('discovery', job_id)
+            ])
+
+    def test_activity_isolated_by_database_and_discovery_creation(self):
+        worker = _create_worker_app(
+            'sqlite:///' + (self.temp_path / 'other.sqlite').as_posix()
+        )
+        worker.config['MULTIMEDIA_WORKER_LOG_DIR'] = str(worker_activity_directory(self.app))
+        with worker.app_context():
+            record_worker_event('discovery', 1, 'other_database', 'folder_error')
+            db.engine.dispose()
+        with self.app.app_context():
+            record_worker_event('discovery', 1, 'previous_job', 'folder_error')
+            created_at = datetime.utcnow()
+            record_worker_event('discovery', 1, 'current_job', 'preparing')
+            self.assertEqual(
+                [event['event'] for event in get_worker_events('discovery', 1)],
+                ['previous_job', 'current_job'],
+            )
+            self.assertEqual(
+                [event['event'] for event in get_worker_events('discovery', 1, since=created_at)],
+                ['current_job'],
+            )
 
     def test_unexpected_worker_failure_persists_traceback_and_process_context(self):
         root_id = self.register_root()
         missing_schema_uri = 'sqlite:///' + str(
             self.temp_path / 'worker-without-schema.db'
         ).replace('\\', '/')
+        popen = subprocess.Popen
+
+        def start_worker_without_schema(*args, **kwargs):
+            kwargs['env']['MULTIMEDIA_DISCOVERY_DATABASE_URI'] = missing_schema_uri
+            return popen(*args, **kwargs)
+
         with self.app.app_context():
             job = create_discovery_job(root_id)
             job_id = job.id
-            original_uri = self.app.config['SQLALCHEMY_DATABASE_URI']
-            self.app.config['SQLALCHEMY_DATABASE_URI'] = missing_schema_uri
-            try:
+            with patch('app.services.multimedia_folder_discovery.subprocess.Popen',
+                       side_effect=start_worker_without_schema):
                 start_discovery_process(self.app, job_id)
-            finally:
-                self.app.config['SQLALCHEMY_DATABASE_URI'] = original_uri
 
         with _process_registry_lock:
             worker_pid = next(iter(_process_registry))

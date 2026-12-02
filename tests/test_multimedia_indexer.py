@@ -27,8 +27,11 @@ from app.models.multimedia import (
 from app.services.multimedia_folder_discovery import (
     create_discovery_job,
     register_discovery_root,
+    resume_discovery_job,
     run_discovery_job,
+    stop_discovery_job,
 )
+from app.services.multimedia_discovery_sources import inventory_selection
 from app.services.multimedia_indexer import (
     DiscoveryManifestError,
     calculate_sha256,
@@ -43,6 +46,7 @@ from app.services.multimedia_indexer import (
 )
 from config import Config
 from migrations.add_multimedia_inventory import upgrade
+from migrations.add_multimedia_verification import upgrade as upgrade_verification
 
 
 class MultimediaIndexerTestCase(unittest.TestCase):
@@ -136,6 +140,157 @@ class MultimediaIndexerTestCase(unittest.TestCase):
     def run_index(self, force_rehash=False, include_subfolders=None):
         source = self.discover(include_subfolders=include_subfolders)
         return self.run_index_from_source(source, force_rehash=force_rehash)
+
+    def test_inventory_selection_and_reuse_use_the_persistent_manifest(self):
+        child = self.root / 'album'
+        child.mkdir()
+        (child / 'track.mp3').write_bytes(b'album')
+        source = self.discover()
+        with patch('os.scandir', side_effect=AssertionError('unexpected enumeration')):
+            response = self.client.post(
+                '/photos/api/inventory/discovery/folder-browser/select',
+                json={'path': str(child / '..' / 'album')},
+            )
+            self.assertEqual(response.status_code, 200)
+            selection = response.get_json()
+            self.assertEqual(selection['active']['pending'], 1)
+            self.assertEqual(selection['active']['generation'], source['generation'])
+            scoped_source = dict(source, folder_id=selection['active']['folder_id'])
+            self.assertEqual(self.run_index_from_source(scoped_source, root=child)[2:], (1, 1, 0))
+            with self.app.app_context():
+                self.assertEqual(inventory_selection(str(child))['active']['valid_sha256'], 1)
+                self.assertIsNone(inventory_selection(str(self.temp_path))['active'])
+                self.assertIsNone(inventory_selection(str(self.temp_path / 'media-old'))['active'])
+
+    def test_nonrecursive_manifest_does_not_cover_children(self):
+        child = self.root / 'album'
+        child.mkdir()
+        self.discover(include_subfolders=False)
+        with self.app.app_context():
+            self.assertFalse(inventory_selection(str(self.root))['active']['include_subfolders'])
+            selection = inventory_selection(str(child))
+            self.assertEqual(selection['registered_root_id'], self.discovery_root_id)
+            self.assertIsNone(selection['active'])
+
+    def test_reusing_an_older_manifest_does_not_mark_newer_inventory_missing(self):
+        child = self.root / 'album'
+        child.mkdir()
+        original_root_id = self.discovery_root_id
+        older_source = self.discover()
+        (child / 'new.mp3').write_bytes(b'added after discovery')
+        with self.app.app_context():
+            self.discovery_root_id = register_discovery_root(str(child)).id
+        newer_source = self.discover()
+        self.assertEqual(self.run_index_from_source(newer_source, root=child)[2:], (1, 1, 0))
+        self.discovery_root_id = original_root_id
+        self.assertEqual(self.run_index_from_source(older_source)[2:], (0, 0, 0))
+        with self.app.app_context():
+            self.assertEqual(MultimediaFile.query.filter_by(filename='new.mp3').one().status, 'indexed')
+
+    def test_subfolder_update_promotes_full_root_and_reuses_unchanged_hashes(self):
+        child = self.root / 'album'
+        child.mkdir()
+        (child / 'old.mp3').write_bytes(b'old')
+        (child / 'changed.mp3').write_bytes(b'old content')
+        (self.root / 'keep.mp3').write_bytes(b'keep')
+        self.run_index()
+        (child / 'old.mp3').unlink()
+        (child / 'changed.mp3').write_bytes(b'new and longer content')
+        (child / 'new.mp3').write_bytes(b'new')
+        with patch('app.routes.photos.start_discovery_process'):
+            response = self.client.post('/photos/api/inventory/discovery/jobs', json={
+                'root_id': self.discovery_root_id, 'path': str(child), 'operation': 'update',
+            })
+        self.assertEqual(response.status_code, 202)
+        candidate = response.get_json()['job']
+        with self.app.app_context():
+            selection = inventory_selection(str(self.root))
+            self.assertNotEqual(selection['active']['generation'], candidate['generation'])
+            self.assertEqual(selection['candidate']['id'], candidate['id'])
+        run_discovery_job(self.app, candidate['id'])
+        with self.app.app_context():
+            active = inventory_selection(str(self.root))['active']
+            self.assertEqual(active['generation'], candidate['generation'])
+            self.assertEqual((active['media_files'], active['valid_sha256'], active['pending']), (3, 1, 2))
+            self.assertEqual(MultimediaFile.query.filter_by(filename='old.mp3').one().status, 'missing')
+        source = dict(root_id=self.discovery_root_id, generation=active['generation'], folder_id=active['folder_id'])
+        self.assertEqual(self.run_index_from_source(source)[2:], (3, 2, 1))
+
+    def test_verification_persists_scope_and_skips_hash_checkpoint_after_resume(self):
+        child = self.root / 'album'
+        child.mkdir()
+        (child / 'first.mp3').write_bytes(b'first')
+        (child / 'second.mp3').write_bytes(b'second')
+        self.run_index()
+        with patch('app.routes.photos.start_discovery_process'):
+            response = self.client.post('/photos/api/inventory/discovery/jobs', json={
+                'root_id': self.discovery_root_id, 'path': str(child), 'operation': 'verify',
+            })
+        self.assertEqual(response.status_code, 202)
+        discovery = response.get_json()['job']
+        with self.app.app_context():
+            stop_discovery_job(discovery['id'])
+            selection = inventory_selection(str(child))
+            self.assertTrue(selection['candidate']['resumable'])
+            self.assertNotEqual(selection['active']['generation'], discovery['generation'])
+            resumed = resume_discovery_job(discovery['id'])
+            self.assertEqual(Path(resumed.verification_path), child)
+        run_discovery_job(self.app, discovery['id'])
+        completed = self.client.get('/photos/api/inventory/discovery/jobs/{}'.format(discovery['id']))
+        verified = completed.get_json()['job']
+        self.assertEqual(Path(verified['verification_path']), child)
+        source = dict(
+            root_id=self.discovery_root_id, generation=verified['generation'],
+            folder_id=verified['verification_folder_id'],
+        )
+        job_id = self.create_job_from_source(source, force_rehash=True, root=child)
+        calls = []
+
+        def interrupt_after_one(*args, **kwargs):
+            manifest = _iter_discovered_files(*args, **kwargs)
+            calls.append(True)
+            if len(calls) == 1:
+                yield from manifest
+                return
+            yield next(manifest)
+            raise RuntimeError('interrupted after checkpoint')
+
+        target = 'app.services.multimedia_indexer.calculate_sha256'
+        with patch('app.services.multimedia_indexer._iter_discovered_files', side_effect=interrupt_after_one):
+            with patch(target, wraps=calculate_sha256) as first_attempt:
+                run_index_job(self.app, job_id)
+            self.assertEqual(first_attempt.call_count, 1)
+        with self.app.app_context():
+            job = db.session.get(MultimediaIndexJob, job_id)
+            self.assertEqual(job.status, 'failed')
+        self.assertEqual(self.run_index_from_source(source, root=child)[2:], (2, 0, 2))
+        with self.app.app_context():
+            self.assertTrue(resume_index_job(job_id).force_rehash)
+        with patch(target, wraps=calculate_sha256) as second_attempt:
+            run_index_job(self.app, job_id)
+        self.assertEqual(second_attempt.call_count, 1)
+        with self.app.app_context():
+            job = db.session.get(MultimediaIndexJob, job_id)
+            self.assertEqual((job.status, job.files_processed, job.files_skipped), ('completed', 1, 1))
+
+    def test_verification_migration_updates_existing_tables_idempotently(self):
+        with self.app.app_context():
+            with db.engine.begin() as connection:
+                connection.exec_driver_sql(
+                    'ALTER TABLE multimedia_discovery_job DROP COLUMN verification_path'
+                )
+                connection.exec_driver_sql(
+                    'ALTER TABLE multimedia_file DROP COLUMN last_verified_job_id'
+                )
+            upgrade_verification(db.engine)
+            upgrade_verification(db.engine)
+            schema = inspect(db.engine)
+            for table, field in (
+                ('multimedia_discovery_job', 'verification_path'),
+                ('multimedia_file', 'last_verified_job_id'),
+            ):
+                columns = {column['name']: column for column in schema.get_columns(table)}
+                self.assertTrue(columns[field]['nullable'])
 
     def test_only_one_inventory_job_can_be_active(self):
         source = self.discover()

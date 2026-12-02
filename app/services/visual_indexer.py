@@ -610,6 +610,9 @@ def start_visual_thread(app, job_id: int) -> None:
         finally:
             with _worker_registry_lock:
                 _active_worker_ids.discard(job_id)
+        from app.services.multimedia_automatic_sha import recover_automatic_sha
+        with app.app_context():
+            recover_automatic_sha(app)
 
     worker = threading.Thread(
         target=run_registered_worker,

@@ -21,7 +21,12 @@ El trabajo más reciente se ha concentrado en integrar el escaneo de fotos con e
 ## Estado de etapas
 
 - **Etapa 3A:** completada. Se superaron 30 pruebas focalizadas.
-- **Siguiente etapa:** 3B.
+- **Etapa 3B:** implementadas la detección de cobertura desde SQLite, la reutilización del manifiesto activo, la actualización y la verificación completa con reanudación.
+- **Actualización desde una subcarpeta:** se redescubre la raíz registrada para conservar su cobertura. La generación activa se mantiene hasta promover una candidata completa. Se reconcilian ausencias en carpetas confirmadas y se conservan los SHA cuyos indicadores de cambio coinciden.
+- **Verificación:** se guarda el alcance durante el descubrimiento y se aprovechan los hashes confirmados por el mismo trabajo SHA-256 al reanudarlo.
+- **Validación 3B:** 12 pruebas focalizadas superadas con SQLite y archivos temporales.
+- **Etapa 3C:** inicio SHA-256 manual por defecto o automático tras validar y promover el descubrimiento. El backend guarda la opción y el alcance, recupera solicitudes pendientes tras un reinicio y vincula como máximo un trabajo automático a cada descubrimiento. Un fallo de lanzamiento conserva el manifiesto activo y deja disponible la recuperación manual.
+- **Validación 3C:** 8 pruebas focalizadas superadas con SQLite y archivos temporales, incluida la ejecución de un worker de descubrimiento real en el entorno de pruebas.
 
 ## Estado funcional
 

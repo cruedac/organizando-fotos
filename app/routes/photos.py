@@ -38,6 +38,7 @@ from app.services.multimedia_discovery_sources import (
     find_discovery_source_for_path,
     get_discovery_source,
     get_discovery_source_by_id,
+    inventory_selection,
     list_discovery_analysis_sources,
 )
 from app.services.multimedia_folder_discovery import (
@@ -45,7 +46,6 @@ from app.services.multimedia_folder_discovery import (
     get_discovery_job,
     list_discovery_roots,
     register_discovery_root,
-    registered_root_for_path,
     reconcile_discovery_job,
     resume_discovery_job,
     serialize_discovery_job,
@@ -92,6 +92,8 @@ def _validated_analysis_source(data):
     if 'folder_path' in data:
         raise ValueError('No se permiten rutas físicas enviadas por el cliente.')
     source = get_discovery_source(root_id, data.get('relative_path', ''))
+    if data.get('generation', source['job'].generation) != source['job'].generation:
+        raise DiscoverySourceError('El descubrimiento activo cambió. Vuelve a seleccionar la carpeta.')
     _, folder = resolve_managed_folder(
         current_app.config,
         root_id,
@@ -460,23 +462,9 @@ def select_discovery_folder_browser_directory():
     if not isinstance(data, dict):
         return jsonify({'error': 'El cuerpo JSON debe ser un objeto.'}), 400
     try:
-        result = validate_folder_browser_directory(data.get('path'))
-    except FolderBrowserError as exc:
-        return jsonify({'error': str(exc)}), exc.status_code
-    registered = registered_root_for_path(result['path'])
-    if registered is None:
-        return jsonify({
-            'path': result['path'],
-            'registered_root_id': None,
-            'relative_path': '',
-        })
-    root, relative_path = registered
-    return jsonify({
-        'path': result['path'],
-        'registered_root_id': root.id,
-        'registered_root_label': root.label,
-        'relative_path': relative_path,
-    })
+        return jsonify(inventory_selection(data.get('path')))
+    except ValueError as exc:
+        return jsonify({'error': str(exc)}), 400
 
 
 @bp.route('/api/inventory/discovery/roots', methods=['POST'])
@@ -485,6 +473,9 @@ def register_inventory_discovery_root():
     if not isinstance(data, dict):
         return jsonify({'error': 'El cuerpo JSON debe ser un objeto.'}), 400
     try:
+        selection = inventory_selection(data.get('root_path'))
+        if selection['relative_path'] and selection['active']:
+            return jsonify({'error': 'La carpeta ya está cubierta por una raíz registrada.'}), 409
         result = validate_folder_browser_directory(data.get('root_path'))
         root = register_discovery_root(
             result['path'],
@@ -517,7 +508,21 @@ def start_inventory_discovery():
     if root is None:
         abort(404)
     try:
-        job = create_discovery_job(root.id)
+        operation = data.get('operation', 'update')
+        if operation not in ('update', 'verify'):
+            raise ValueError('Operación de descubrimiento no válida.')
+        sha_mode = data.get('sha_mode', 'manual')
+        if sha_mode not in ('manual', 'automatic'):
+            raise ValueError('El inicio de SHA-256 debe ser manual o automático.')
+        selection = inventory_selection(data.get('path', root.root_path))
+        if selection['registered_root_id'] != root.id:
+            raise ValueError('La carpeta seleccionada no corresponde a esta raíz.')
+        job = create_discovery_job(
+            root.id,
+            recursive=bool(selection['relative_path']),
+            verification_path=selection['path'] if operation == 'verify' else None,
+            automatic_sha_path=selection['path'] if sha_mode == 'automatic' else None,
+        )
     except ValueError as exc:
         return jsonify({'error': str(exc)}), 400
     except RuntimeError as exc:
@@ -649,7 +654,13 @@ def get_multimedia_worker_activity(job_type, job_id):
         abort(404)
     try:
         limit = _integer_query_arg('limit', 20)
-        events = get_worker_events(job_type, job_id, limit=limit)
+        if job_type == 'discovery':
+            job = db.session.get(MultimediaDiscoveryJob, job_id)
+            if job is None:
+                abort(404)
+            events = get_worker_events(job_type, job_id, limit=limit, since=job.created_at)
+        else:
+            events = get_worker_events(job_type, job_id, limit=limit)
     except ValueError as exc:
         return jsonify({'error': str(exc)}), 400
     return jsonify({

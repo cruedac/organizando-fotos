@@ -40,8 +40,8 @@
              data-job-url="{{ url_for('photos.get_inventory_discovery_job', job_id=0) }}"
              data-job-detail-url="{{ url_for('photos.inventory_discovery_job_detail', job_id=0) }}"
              data-activity-url="{{ url_for('photos.get_multimedia_worker_activity', job_type='discovery', job_id=0) }}"
-             data-analysis-sources-url="{{ url_for('photos.get_discovery_analysis_sources') }}"
              data-resume-url="{{ url_for('photos.resume_inventory_discovery_job', job_id=0) }}"
+             data-sha-resume-url="{{ url_for('photos.resume_multimedia_index_job', job_id=0) }}"
              data-stop-url="{{ url_for('photos.stop_inventory_discovery_job', job_id=0) }}"
              data-reset-url="{{ url_for('photos.reset_multimedia_inventory') }}"
              data-drives-url="{{ url_for('photos.get_discovery_folder_browser_drives') }}"
@@ -75,15 +75,29 @@
                         <label class="form-check-label" for="includeDiscoverySubfolders">Incluir todas las subcarpetas</label>
                     </div>
                 </div>
-                <div class="col-12 d-flex gap-2">
+                <div class="col-md-4">
+                    <label class="form-label" for="discoveryShaMode">Inicio de SHA-256 tras descubrir</label>
+                    <select class="form-select" id="discoveryShaMode">
+                        <option value="manual" selected>Manual</option>
+                        <option value="automatic">Automático</option>
+                    </select>
+                </div>
+                <div class="col-12 d-flex flex-wrap gap-2">
                     <button class="btn btn-outline-primary" type="button" id="registerDiscoveryRootBtn">
                         Registrar carpeta
                     </button>
                     <button class="btn btn-primary" type="button" id="startDiscoveryBtn" disabled>
                         Descubrir
                     </button>
+                    <button class="btn btn-outline-primary" type="button" id="reuseInventoryBtn" disabled>
+                        Reutilizar inventario
+                    </button>
+                    <button class="btn btn-outline-primary" type="button" id="verifyInventoryBtn" hidden disabled>
+                        Verificación completa
+                    </button>
                 </div>
             </div>
+            <p id="inventorySelectionStatus" class="small mb-3" aria-live="polite"></p>
             <div class="d-flex flex-wrap gap-2 mb-3">
                 <button class="btn btn-outline-danger" type="button" id="stopDiscoveryBtn" disabled>
                     Parar proceso

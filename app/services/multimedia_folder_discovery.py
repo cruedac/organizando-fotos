@@ -23,6 +23,8 @@ from app.models.database import FileType
 from app.models.multimedia import (
     MultimediaDiscoveryJob,
     MultimediaDiscoveredFile,
+    MultimediaDuplicateReview,
+    MultimediaFile,
     MultimediaFolder,
     MultimediaIndexJob,
     MultimediaOperationLock,
@@ -40,6 +42,7 @@ from app.services.multimedia_exclusions import (
 from app.services.multimedia_worker_activity import (
     get_worker_events,
     record_worker_event,
+    worker_activity_directory,
 )
 from app.services.multimedia_worker_process import (
     WORKER_OWNER_TOKEN,
@@ -213,7 +216,7 @@ def register_discovery_root(
     return root
 
 
-def registered_root_for_path(path: str) -> tuple[MultimediaRoot, str] | None:
+def registered_roots_for_path(path: str) -> list:
     target_path = _normalize_configured_path(path)
     matches = []
     for root in MultimediaRoot.query.all():
@@ -229,10 +232,10 @@ def registered_root_for_path(path: str) -> tuple[MultimediaRoot, str] | None:
             continue
         if common == root_path:
             matches.append((len(root_path), root, relative_path))
-    if not matches:
-        return None
-    _, root, relative_path = max(matches, key=lambda match: match[0])
-    return root, '' if relative_path == '.' else relative_path.replace('\\', '/')
+    return [
+        (root, '' if relative == '.' else relative.replace('\\', '/'))
+        for _, root, relative in sorted(matches, key=lambda match: -match[0])
+    ]
 
 
 def _paths_overlap(first: str, second: str) -> bool:
@@ -380,7 +383,10 @@ def _prune_obsolete_discovery_generations(root: MultimediaRoot) -> None:
             db.session.commit()
 
 
-def create_discovery_job(root_id: int) -> MultimediaDiscoveryJob:
+def create_discovery_job(
+    root_id: int, *, recursive: bool = False, verification_path: str | None = None,
+    automatic_sha_path: str | None = None,
+) -> MultimediaDiscoveryJob:
     recover_expired_discovery_jobs()
     root = MultimediaRoot.query.get(root_id)
     if root is None:
@@ -393,6 +399,9 @@ def create_discovery_job(root_id: int) -> MultimediaDiscoveryJob:
             'Reanúdalo antes de iniciar otro.'
         )
     _prune_obsolete_discovery_generations(root)
+    active_job = MultimediaDiscoveryJob.query.filter_by(
+        root_id=root.id, generation=root.active_generation, status='completed',
+    ).first()
 
     now = datetime.utcnow()
     generation = root.discovery_generation + 1
@@ -410,7 +419,12 @@ def create_discovery_job(root_id: int) -> MultimediaDiscoveryJob:
         active_lock=root_path,
         scan_token=token,
         status='pending',
-        include_subfolders=root.include_subfolders,
+        include_subfolders=(
+            recursive or root.include_subfolders
+            or bool(active_job and active_job.include_subfolders)
+        ),
+        verification_path=verification_path,
+        automatic_sha_path=automatic_sha_path,
         file_manifest_version=0,
         cancel_requested_at=None,
         folders_total=1,
@@ -1073,6 +1087,32 @@ def _file_manifest_is_complete(job: MultimediaDiscoveryJob) -> bool:
     )
 
 
+def _reconcile_confirmed_absences(root, generation):
+    if root.active_generation is None:
+        return
+    old_files = MultimediaDiscoveredFile.query.filter_by(
+        root_id=root.id, discovery_generation=root.active_generation,
+    ).filter(MultimediaDiscoveredFile.media_type.isnot(None))
+    current_files = MultimediaDiscoveredFile.query.filter_by(
+        root_id=root.id, discovery_generation=generation,
+    ).with_entities(MultimediaDiscoveredFile.path)
+    confirmed_folders = MultimediaFolder.query.filter_by(
+        root_id=root.id, discovery_generation=generation,
+    ).with_entities(MultimediaFolder.path)
+    absent = MultimediaFile.query.filter(
+        MultimediaFile.path.in_(old_files.with_entities(MultimediaDiscoveredFile.path)),
+        MultimediaFile.path.not_in(current_files),
+        MultimediaFile.folder_path.in_(confirmed_folders),
+    )
+    MultimediaDuplicateReview.query.filter(
+        MultimediaDuplicateReview.file_id.in_(absent.with_entities(MultimediaFile.id))
+    ).delete(synchronize_session=False)
+    absent.update(
+        {'status': 'missing', 'error_message': None},
+        synchronize_session=False,
+    )
+
+
 def run_discovery_job(
     app,
     job_id: int,
@@ -1199,6 +1239,7 @@ def run_discovery_job(
                 else:
                     current_job.status = 'completed'
                     current_job.file_manifest_version = 1
+                    _reconcile_confirmed_absences(root, current_job.generation)
                     root.active_generation = current_job.generation
                     root.candidate_generation = None
                     root.availability_status = 'available'
@@ -1276,9 +1317,10 @@ def start_discovery_process(app, job_id: int) -> None:
         if job is None or job.status != 'pending':
             return
         environment = os.environ.copy()
-        environment['MULTIMEDIA_DISCOVERY_DATABASE_URI'] = app.config[
-            'SQLALCHEMY_DATABASE_URI'
-        ]
+        environment['MULTIMEDIA_DISCOVERY_DATABASE_URI'] = db.engine.url.render_as_string(
+            hide_password=False,
+        )
+        environment['MULTIMEDIA_WORKER_LOG_DIR'] = str(worker_activity_directory(app))
         worker_executable = sys.executable
         if os.name == 'nt':
             base_executable = getattr(sys, '_base_executable', None)
@@ -1354,17 +1396,6 @@ def start_discovery_process(app, job_id: int) -> None:
         def watch_process():
             stderr_output = process.communicate()[1]
             exit_code = process.returncode
-            record_worker_event(
-                'discovery',
-                job_id,
-                'process_exit' if exit_code == 0 else 'worker_lost',
-                'worker_exit',
-                message=(
-                    stderr_output.decode('utf-8', errors='replace')[-12000:]
-                    if stderr_output
-                    else 'Código de salida {}'.format(exit_code)
-                ),
-            )
             try:
                 with app.app_context():
                     finished_job = MultimediaDiscoveryJob.query.filter_by(
@@ -1466,6 +1497,9 @@ def start_discovery_process(app, job_id: int) -> None:
             finally:
                 with _process_registry_lock:
                     _process_registry.pop(process.pid, None)
+                from app.services.multimedia_automatic_sha import recover_automatic_sha
+                with app.app_context():
+                    recover_automatic_sha(app)
 
         threading.Thread(
             target=watch_process,
@@ -1589,6 +1623,8 @@ def reconcile_discovery_job(job_id: int) -> MultimediaDiscoveryJob | None:
 
 
 def serialize_discovery_job(job: MultimediaDiscoveryJob) -> dict:
+    from app.services.multimedia_automatic_sha import automatic_sha_job
+    sha_job = automatic_sha_job(job.id) if job.automatic_sha_path else None
     alive = process_is_running(
         job.worker_pid,
         job.worker_process_started_at,
@@ -1634,7 +1670,7 @@ def serialize_discovery_job(job: MultimediaDiscoveryJob) -> dict:
             ('partial', 'error', 'unavailable')
         ),
     ).order_by(MultimediaFolder.id).all()
-    activity = get_worker_events('discovery', job.id)
+    activity = get_worker_events('discovery', job.id, since=job.created_at)
     resumable = job.status in (
         'interrupted',
         'failed',
@@ -1642,12 +1678,34 @@ def serialize_discovery_job(job: MultimediaDiscoveryJob) -> dict:
         'stopped',
         'cancelled',
     )
+    selected_folder_id = None
+    selected_path = job.verification_path or job.automatic_sha_path
+    if root and root.active_generation == job.generation and selected_path:
+        selected_folder_id = db.session.query(MultimediaFolder.id).filter_by(
+            root_id=root.id, discovery_generation=job.generation,
+            path=selected_path,
+        ).scalar()
     return {
         'id': job.id,
         'root_id': job.root_id,
         'root_label': root.label if root else None,
         'root_path': root.root_path if root else None,
         'include_subfolders': job.include_subfolders,
+        'verification_path': job.verification_path,
+        'verification_folder_id': selected_folder_id if job.verification_path else None,
+        'sha_mode': 'automatic' if job.automatic_sha_path else 'manual',
+        'automatic_sha': ({
+            'job_id': sha_job.id if sha_job else None,
+            'path': job.automatic_sha_path,
+            'folder_id': selected_folder_id,
+            'status': sha_job.status if sha_job else (
+                'failed' if job.automatic_sha_error else 'waiting'
+                if job.status in ('completed', 'pending', 'running', 'stopping') else 'paused'
+            ),
+            'error': job.automatic_sha_error,
+            'processed': sha_job.files_processed + sha_job.files_skipped if sha_job else 0,
+            'total': sha_job.files_found if sha_job else 0,
+        } if job.automatic_sha_path else None),
         'status': display_status,
         'persisted_status': job.status,
         'generation': job.generation,
