@@ -59,14 +59,42 @@ def create_app(config_class=Config):
     
     from migrations.add_multimedia_inventory import upgrade as upgrade_multimedia_inventory
     from migrations.add_duplicate_review import upgrade as upgrade_duplicate_review
+    from migrations.add_multimedia_folders import upgrade as upgrade_multimedia_folders
+    from migrations.add_multimedia_discovered_files import (
+        upgrade as upgrade_multimedia_discovered_files,
+    )
+    from migrations.add_multimedia_discovery_controls import (
+        upgrade as upgrade_multimedia_discovery_controls,
+    )
+    from migrations.add_multimedia_discovery_subfolders import (
+        upgrade as upgrade_multimedia_discovery_subfolders,
+    )
+    from migrations.add_multimedia_active_generations import (
+        upgrade as upgrade_multimedia_active_generations,
+    )
+    from migrations.add_analysis_discovery_source import (
+        upgrade as upgrade_analysis_discovery_source,
+    )
+    from migrations.add_multimedia_worker_monitoring import (
+        upgrade as upgrade_multimedia_worker_monitoring,
+    )
     from app.services.multimedia_indexer import recover_expired_index_jobs
+    from app.services.multimedia_folder_discovery import recover_expired_discovery_jobs
     from app.services.visual_indexer import recover_expired_visual_jobs
     with app.app_context():
         upgrade_multimedia_inventory(db.engine)
         upgrade_duplicate_review(db.engine)
+        upgrade_multimedia_folders(db.engine)
+        upgrade_multimedia_discovered_files(db.engine)
+        upgrade_multimedia_discovery_controls(db.engine)
+        upgrade_multimedia_discovery_subfolders(db.engine)
+        upgrade_multimedia_active_generations(db.engine)
+        upgrade_analysis_discovery_source(db.engine)
+        upgrade_multimedia_worker_monitoring(db.engine)
         db.create_all()
         recover_expired_index_jobs()
         recover_expired_visual_jobs()
+        recover_expired_discovery_jobs()
     from .models.database import (
         ensure_table_field_description_column,
         ensure_photos_scan_table,

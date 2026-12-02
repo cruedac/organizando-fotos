@@ -23,6 +23,21 @@
                             Incluir subdirectorios en el análisis
                         </label>
                     </div>
+                    <div class="mt-3">
+                        <span class="form-label d-block">Tipos de archivo</span>
+                        <div class="form-check form-check-inline">
+                            <input class="form-check-input analysis-file-type" type="checkbox" id="analysisImages" value="images" checked>
+                            <label class="form-check-label" for="analysisImages">Imágenes</label>
+                        </div>
+                        <div class="form-check form-check-inline">
+                            <input class="form-check-input analysis-file-type" type="checkbox" id="analysisVideos" value="videos" checked>
+                            <label class="form-check-label" for="analysisVideos">Videos</label>
+                        </div>
+                        <div class="form-check form-check-inline">
+                            <input class="form-check-input analysis-file-type" type="checkbox" id="analysisAudio" value="audio" checked>
+                            <label class="form-check-label" for="analysisAudio">Audio</label>
+                        </div>
+                    </div>
                 </div>
 
                 <!-- Modal del Explorador de Archivos -->
@@ -214,9 +229,15 @@ document.addEventListener('DOMContentLoaded', function() {
     document.getElementById('scanButton').addEventListener('click', async () => {
         const folderPath = document.getElementById('folderPath').value;
         const scanSubdirs = document.getElementById('scanSubdirs').checked;
+        const fileTypes = Array.from(document.querySelectorAll('.analysis-file-type:checked'))
+            .map(input => input.value);
         
         if (!folderPath) {
             alert('Por favor, selecciona una carpeta primero.');
+            return;
+        }
+        if (fileTypes.length === 0) {
+            alert('Selecciona al menos un tipo de archivo.');
             return;
         }
         
@@ -253,13 +274,6 @@ document.addEventListener('DOMContentLoaded', function() {
         const progressInterval = setInterval(updateProgressText, 500);
         
         try {
-            // Usar EventSource para recibir actualizaciones en tiempo real
-            const eventSource = new EventSource('/scan-progress?' + new URLSearchParams({
-                folder_path: folderPath,
-                scan_subdirs: scanSubdirs
-            }));
-            
-            // Pero necesitamos POST, así que usamos fetch con streaming
             const response = await fetch('/scan-progress', {
                 method: 'POST',
                 headers: {
@@ -267,7 +281,8 @@ document.addEventListener('DOMContentLoaded', function() {
                 },
                 body: JSON.stringify({ 
                     folder_path: folderPath,
-                    scan_subdirs: scanSubdirs
+                    scan_subdirs: scanSubdirs,
+                    file_types: fileTypes
                 }),
             });
             

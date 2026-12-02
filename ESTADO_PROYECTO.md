@@ -1,7 +1,8 @@
 # Estado actual del proyecto - organizando-fotos
 
-> **Actualizado:** 28 de noviembre de 2026
-> **Rama actual:** `feature/photos-management`  
+> **Actualizado:** 2 de diciembre de 2026
+> **Rama actual:** `feature/multimedia-folder-inventory`
+>
 > **Versión:** 2.0.0-dev
 
 ## Resumen ejecutivo
@@ -10,11 +11,17 @@
 
 El trabajo más reciente se ha concentrado en integrar el escaneo de fotos con el catálogo persistente y corregir el guardado de resúmenes:
 
-- El scanner usa las rutas principales `/scan` y `/scan/save`.
+- La interfaz de escaneo está unificada en `/fotos`; la ruta antigua `/photos/scanner` redirige allí por compatibilidad.
+- El análisis muestra progreso en tiempo real y guarda resultados mediante `/scan/save`.
 - Los resultados pueden guardar un resumen general y el detalle de las carpetas analizadas.
 - Se incorporaron los contadores de imágenes, videos y audio al flujo de fotos.
 - El modelo `PhotoScanSummary.directory` se definió como obligatorio y se alineó con el guardado existente.
 - El menú principal enlaza directamente al centro de fotos y al análisis de contenido.
+
+## Estado de etapas
+
+- **Etapa 3A:** completada. Se superaron 30 pruebas focalizadas.
+- **Siguiente etapa:** 3B.
 
 ## Estado funcional
 
@@ -22,8 +29,7 @@ El trabajo más reciente se ha concentrado en integrar el escaneo de fotos con e
 
 #### Centro de fotos
 - [x] Hub de navegación en `/photos/`.
-- [x] Scanner de carpetas con extensión configurable.
-- [x] Progreso de escaneo mediante SSE y procesamiento en segundo plano.
+- [x] Escaneo de carpetas con selección de tipo, progreso mediante SSE y procesamiento en segundo plano.
 - [x] Resumen por tipo de archivo y por extensión.
 - [x] Guardado del resumen general y detalle de carpetas.
 - [x] Listado y edición de resúmenes guardados.
@@ -109,8 +115,8 @@ app/
 
 Los principales blueprints son:
 
-- `main`: página principal, analizador, scanner y explorador.
-- `photos`: centro de fotos, scanner y resúmenes.
+- `main`: página principal, análisis de contenido y explorador.
+- `photos`: centro de fotos, inventario y resúmenes.
 - `videos`: catálogo y CRUD de películas.
 - `maintenance`: estadísticas, backups, exportaciones y configuraciones.
 - `tables`: tablas dinámicas y registros.
@@ -158,14 +164,13 @@ El repositorio contiene modificaciones sin confirmar, principalmente relacionada
 - `app/routes/main.py`
 - `app/templates/base.html`
 - `app/templates/photos/hub.html`
-- `app/templates/photos/scanner.html`
 - `data/multimedia.db`
 - `data/multimedia.bk`
 
 Antes de publicar estos cambios conviene ejecutar la aplicación y validar:
 
 1. Escanear una carpeta con subdirectorios.
-2. Guardar el resultado desde el scanner de fotos.
+2. Guardar el resultado desde la pantalla de análisis de contenido.
 3. Confirmar en SQLite las filas de `photos_scan` y `photos_scan_summary`.
 4. Abrir el listado de resúmenes y comprobar los contadores y tamaños.
 5. Validar el analizador individual de imágenes y videos.
@@ -208,6 +213,6 @@ Antes de publicar estos cambios conviene ejecutar la aplicación y validar:
 ## Recursos
 
 - Repositorio: https://github.com/cruedac/organizando-fotos
-- Rama: `feature/photos-management`
+- Rama: `feature/multimedia-folder-inventory`
 - Inicio local: `python run.py`
 - Documentación adicional: `README.md`, `GUIA_USUARIO.md`, `CAMBIOS_SCANNER.md`, `RESUMEN_OPTIMIZACIONES.md` y `deploy/README.md`

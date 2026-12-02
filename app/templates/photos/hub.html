@@ -9,27 +9,27 @@
             <h1 class="mb-4">Centro de Fotos</h1>
             
             <div class="row g-4">
-                <!-- Scanner de Archivos -->
+                <!-- Análisis multimedia -->
                 <div class="col-md-6">
                     <div class="card h-100 shadow-sm hover-card">
                         <div class="card-header bg-primary text-white">
                             <h5 class="mb-0">
-                                <i class="bi bi-search"></i> Scanner de Archivos Multimedia
+                                <i class="bi bi-search"></i> Analizar contenido multimedia
                             </h5>
                         </div>
                         <div class="card-body">
                             <p class="card-text">
-                                Escanea carpetas y guarda el detalle por carpeta en el catálogo, junto con un resumen de imágenes, videos y audio.
+                                Escanea carpetas con progreso en tiempo real y permite guardar el resumen y el detalle por carpeta.
                             </p>
                             <div class="mt-3">
                                 <small class="text-muted">
-                                    <i class="bi bi-info-circle"></i> Funcionalidad: Búsqueda recursiva, filtrado por tipo
+                                    <i class="bi bi-info-circle"></i> Búsqueda recursiva y progreso en tiempo real
                                 </small>
                             </div>
                         </div>
                         <div class="card-footer bg-light">
-                            <a href="{{ url_for('photos.scanner') }}" class="btn btn-primary w-100">
-                                <i class="bi bi-arrow-right"></i> Abrir Scanner
+                            <a href="{{ url_for('main.photos') }}" class="btn btn-primary w-100">
+                                <i class="bi bi-arrow-right"></i> Analizar contenido
                             </a>
                         </div>
                     </div>
@@ -61,32 +61,6 @@
                     </div>
                 </div>
 
-                <!-- Análisis de contenido -->
-                <div class="col-md-6">
-                    <div class="card h-100 shadow-sm hover-card">
-                        <div class="card-header bg-secondary text-white">
-                            <h5 class="mb-0">
-                                <i class="bi bi-search"></i> Analizar contenido
-                            </h5>
-                        </div>
-                        <div class="card-body">
-                            <p class="card-text">
-                                Acceso alternativo al análisis, con progreso en tiempo real. Usa el mismo catálogo y guardado detallado que el Scanner.
-                            </p>
-                            <div class="mt-3">
-                                <small class="text-muted">
-                                    <i class="bi bi-info-circle"></i> Funcionalidad: Progreso en tiempo real
-                                </small>
-                            </div>
-                        </div>
-                        <div class="card-footer bg-light">
-                            <a href="{{ url_for('main.photos') }}" class="btn btn-secondary w-100">
-                                <i class="bi bi-arrow-right"></i> Analizar contenido
-                            </a>
-                        </div>
-                    </div>
-                </div>
-
                 <div class="col-md-6">
                     <div class="card h-100 shadow-sm hover-card">
                         <div class="card-header bg-success text-white">
@@ -97,7 +71,7 @@
                                 Indexa de forma incremental, reanuda trabajos, consulta duplicados SHA-256
                                 y agrupa imágenes con similitud visual.
                             </p>
-                            <small class="text-muted">Sistema independiente del scanner antiguo.</small>
+                            <small class="text-muted">Inventario persistente independiente del análisis por carpetas.</small>
                         </div>
                         <div class="card-footer bg-light">
                             <a href="{{ url_for('photos.inventory_dashboard') }}" class="btn btn-success w-100">
@@ -138,7 +112,7 @@
             <div class="mt-5 p-4 bg-light rounded">
                 <h5>💡 Consejos de uso:</h5>
                 <ul class="mb-0 small">
-                    <li>Comienza con el <strong>Scanner</strong> para indexar tus carpetas</li>
+                    <li>Comienza con <strong>Analizar contenido</strong> para escanear tus carpetas</li>
                     <li>Consulta el <strong>Resumen</strong> para ver estadísticas agregadas</li>
                     <li>Usa <strong>Análisis Detallado</strong> para investigar archivos específicos</li>
                 </ul>

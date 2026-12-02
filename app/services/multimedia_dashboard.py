@@ -8,48 +8,31 @@ from pathlib import Path, PureWindowsPath
 
 from sqlalchemy import and_, func, or_
 
-from app.models.multimedia import MultimediaFile, MultimediaIndexJob, MultimediaVisualJob
-from app.services.multimedia_indexer import normalize_path, normalize_root
-
-
-def _configured_roots(config) -> list:
-    roots = config.get('MULTIMEDIA_ALLOWED_ROOTS', [])
-    if isinstance(roots, str):
-        roots = [item for item in roots.split(os.pathsep) if item.strip()]
-    if not isinstance(roots, (list, tuple)):
-        raise ValueError('MULTIMEDIA_ALLOWED_ROOTS debe ser una lista de rutas.')
-    return list(roots)
-
-
-def _root_label(root: Path) -> str:
-    return root.name or root.anchor or 'Carpeta permitida'
+from app.models.multimedia import (
+    MultimediaFile,
+    MultimediaIndexJob,
+    MultimediaRoot,
+    MultimediaVisualJob,
+)
+from app.services.multimedia_indexer import normalize_path
+from app.services.multimedia_worker_activity import get_worker_events
 
 
 def list_allowed_roots(config) -> list:
-    result = []
-    for root_id, configured_path in enumerate(_configured_roots(config)):
-        candidate = Path(configured_path).expanduser()
-        try:
-            root = normalize_root(str(candidate))
-        except (OSError, ValueError):
-            result.append({
-                'id': root_id,
-                'name': _root_label(candidate),
-                'available': False,
-            })
-        else:
-            result.append({
-                'id': root_id,
-                'name': _root_label(root),
-                'available': True,
-            })
-    return result
+    return [{
+        'id': root.id,
+        'name': root.label,
+        'path': root.root_path,
+        'available': True,
+    } for root in MultimediaRoot.query.order_by(
+        MultimediaRoot.label.collate('NOCASE'),
+        MultimediaRoot.id,
+    ).all()]
 
 
 def resolve_managed_folder(config, root_id, relative_path='') -> tuple:
-    roots = _configured_roots(config)
-    if type(root_id) is not int or root_id < 0 or root_id >= len(roots):
-        raise ValueError('La raíz seleccionada no está permitida.')
+    if type(root_id) is not int or root_id < 1:
+        raise ValueError('La carpeta seleccionada no está registrada.')
     if not isinstance(relative_path, str):
         raise ValueError('La ruta relativa debe ser texto.')
     if '\x00' in relative_path:
@@ -66,7 +49,10 @@ def resolve_managed_folder(config, root_id, relative_path='') -> tuple:
     ):
         raise ValueError('Solo se permiten carpetas dentro de la raíz permitida.')
 
-    root = normalize_root(str(Path(roots[root_id]).expanduser()))
+    registered_root = MultimediaRoot.query.get(root_id)
+    if registered_root is None:
+        raise ValueError('La carpeta seleccionada no está registrada.')
+    root = Path(registered_root.root_path)
     folder = root.joinpath(*relative.parts)
     current = root
     for part in relative.parts:
@@ -90,54 +76,39 @@ def resolve_managed_folder(config, root_id, relative_path='') -> tuple:
 
 def is_managed_folder(config, folder_path: str) -> bool:
     target = normalize_path(Path(folder_path))
-    for configured_path in _configured_roots(config):
+    for registered_root in MultimediaRoot.query.all():
         try:
-            root = normalize_root(str(Path(configured_path).expanduser()))
-            normalized_root = normalize_path(root)
+            normalized_root = normalize_path(Path(registered_root.root_path))
             if os.path.commonpath((normalized_root, target)) == normalized_root:
                 return True
-        except (OSError, ValueError):
+        except ValueError:
             continue
     return False
 
 
 def folder_access_allowed(config, folder_path: str) -> bool:
-    return not _configured_roots(config) or is_managed_folder(config, folder_path)
+    return is_managed_folder(config, folder_path)
 
 
 def operation_lock_scope(config, folder_path: str) -> str:
     target = normalize_path(Path(folder_path))
     matching_roots = []
-    for configured_path in _configured_roots(config):
+    for registered_root in MultimediaRoot.query.all():
         try:
-            root = normalize_root(str(Path(configured_path).expanduser()))
-            normalized_root = normalize_path(root)
+            normalized_root = normalize_path(Path(registered_root.root_path))
             if os.path.commonpath((normalized_root, target)) == normalized_root:
                 matching_roots.append(normalized_root)
-        except (OSError, ValueError):
+        except ValueError:
             continue
     return max(matching_roots, key=len) if matching_roots else target
 
 
-def list_child_directories(folder: Path, root: Path) -> list:
-    directories = []
-    with os.scandir(folder) as entries:
-        for entry in entries:
-            if not entry.is_dir(follow_symlinks=False):
-                continue
-            child = Path(entry.path)
-            junction_check = getattr(child, 'is_junction', None)
-            if child.is_symlink() or bool(junction_check and junction_check()):
-                continue
-            relative = child.relative_to(root)
-            directories.append({
-                'name': entry.name,
-                'relative_path': str(relative),
-            })
-    return sorted(directories, key=lambda item: item['name'].casefold())
-
-
-def _folder_filter(folder_path: str):
+def _folder_filter(
+    folder_path: str,
+    allowed_directories: list[str] | None = None,
+):
+    if allowed_directories is not None:
+        return MultimediaFile.folder_path.in_(allowed_directories)
     prefix = folder_path.rstrip(os.sep) + os.sep
     return or_(
         MultimediaFile.folder_path == folder_path,
@@ -148,8 +119,11 @@ def _folder_filter(folder_path: str):
     )
 
 
-def get_inventory_overview(folder_path: str) -> dict:
-    scope = _folder_filter(folder_path)
+def get_inventory_overview(
+    folder_path: str,
+    allowed_directories: list[str] | None = None,
+) -> dict:
+    scope = _folder_filter(folder_path, allowed_directories)
     totals = (
         MultimediaFile.query.with_entities(
             MultimediaFile.media_type,
@@ -216,8 +190,15 @@ def _safe_error(message, folder_path: str):
     )[:1000]
 
 
-def list_inventory_files(folder_path: str, page: int, per_page: int) -> dict:
-    query = MultimediaFile.query.filter(_folder_filter(folder_path))
+def list_inventory_files(
+    folder_path: str,
+    page: int,
+    per_page: int,
+    allowed_directories: list[str] | None = None,
+) -> dict:
+    query = MultimediaFile.query.filter(
+        _folder_filter(folder_path, allowed_directories)
+    )
     total = query.count()
     rows = query.order_by(
         MultimediaFile.filename.collate('NOCASE'),
@@ -250,12 +231,35 @@ def list_inventory_files(folder_path: str, page: int, per_page: int) -> dict:
 
 
 def _job_result(job, job_type: str, folder_path: str) -> dict:
+    from app.services.multimedia_indexer import is_index_worker_active
+    from app.services.visual_indexer import is_visual_worker_active
+
     visual = job_type == 'visual'
     total = job.files_total if visual else job.files_found
     processed = job.files_processed
     skipped = job.files_skipped
     errors = job.files_with_errors
+    activity = get_worker_events(job_type, job.id)
     completed = job.status in ('completed', 'completed_with_errors')
+    worker_alive = (
+        is_visual_worker_active(job.id)
+        if visual
+        else is_index_worker_active(job.id)
+    )
+    display_status = job.status
+    if job.status == 'running' and not worker_alive:
+        display_status = 'worker_lost'
+    elif job.status == 'interrupted':
+        display_status = 'worker_lost'
+    elif job.status == 'failed':
+        display_status = 'error'
+    elif (
+        job.status == 'running'
+        and worker_alive
+        and job.checkpoint_at
+        and (datetime.utcnow() - job.checkpoint_at).total_seconds() >= 900
+    ):
+        display_status = 'stalled'
     considered = processed + skipped + errors
     percent = 100 if completed else (
         min(99, round(considered * 100 / total)) if total else 0
@@ -265,7 +269,8 @@ def _job_result(job, job_type: str, folder_path: str) -> dict:
     return {
         'id': job.id,
         'type': job_type,
-        'status': job.status,
+        'status': display_status,
+        'persisted_status': job.status,
         'force_rehash': getattr(job, 'force_rehash', None),
         'force_reanalysis': getattr(job, 'force_reanalysis', None),
         'files_found': total,
@@ -284,7 +289,45 @@ def _job_result(job, job_type: str, folder_path: str) -> dict:
         'started_at': job.started_at.isoformat() if job.started_at else None,
         'finished_at': job.finished_at.isoformat() if job.finished_at else None,
         'elapsed_seconds': elapsed,
-        'resumable': job.status in ('interrupted', 'failed'),
+        'resumable': display_status in (
+            'interrupted',
+            'failed',
+            'worker_lost',
+            'error',
+        ),
+        'worker_alive': worker_alive,
+        'worker_pid': (
+            job.worker_pid
+            or next(
+                (
+                    event.get('worker_pid')
+                    for event in reversed(activity)
+                    if event.get('worker_pid') is not None
+                ),
+                None,
+            )
+        ),
+        'phase': job.phase or ('visual_analysis' if visual else 'indexing'),
+        'current_item': job.current_item,
+        'last_completed_item': (
+            job.last_filename if visual
+            else Path(job.last_path).name if job.last_path
+            else None
+        ),
+        'last_activity_at': (
+            job.heartbeat_at.isoformat()
+            if job.heartbeat_at
+            else job.updated_at.isoformat() if job.updated_at else None
+        ),
+        'last_checkpoint_at': (
+            job.checkpoint_at.isoformat() if job.checkpoint_at else None
+        ),
+        'no_progress_observed': (
+            worker_alive
+            and job.checkpoint_at is not None
+            and (datetime.utcnow() - job.checkpoint_at).total_seconds() >= 120
+        ),
+        'activity': activity,
     }
 
 

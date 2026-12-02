@@ -6,6 +6,7 @@ import logging
 import os
 import threading
 import time
+import traceback
 import uuid
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -18,6 +19,10 @@ from app.models.multimedia import MultimediaFile, MultimediaVisualJob
 from app.services.multimedia_operation_lock import (
     acquire_operation_lock,
     release_operation_lock,
+)
+from app.services.multimedia_worker_activity import (
+    get_worker_events,
+    record_worker_event,
 )
 from app.services.multimedia_indexer import normalize_path, normalize_root
 from app.services.visual_hashing import (
@@ -49,9 +54,18 @@ def _root_filter(root_path: str):
     )
 
 
-def _candidate_query(root_path: str, selection_ids: list | None):
+def _candidate_query(
+    root_path: str,
+    selection_ids: list | None,
+    discovered_directories: list[str] | None = None,
+):
+    scope_filter = (
+        MultimediaFile.folder_path.in_(discovered_directories)
+        if discovered_directories is not None
+        else _root_filter(root_path)
+    )
     query = MultimediaFile.query.filter(
-        _root_filter(root_path),
+        scope_filter,
         MultimediaFile.media_type == 'image',
         MultimediaFile.status == 'indexed',
     )
@@ -62,7 +76,11 @@ def _candidate_query(root_path: str, selection_ids: list | None):
     return query
 
 
-def _validate_selected_files(root: Path, file_ids: list) -> list:
+def _validate_selected_files(
+    root: Path,
+    file_ids: list,
+    discovered_directories: list[str] | None = None,
+) -> list:
     if not isinstance(file_ids, list) or not file_ids:
         raise ValueError('file_ids debe ser una lista no vacía de identificadores.')
     if any(type(file_id) is not int or file_id < 1 for file_id in file_ids):
@@ -70,9 +88,14 @@ def _validate_selected_files(root: Path, file_ids: list) -> list:
     if len(file_ids) != len(set(file_ids)):
         raise ValueError('file_ids no debe contener identificadores repetidos.')
 
+    scope_filter = (
+        MultimediaFile.folder_path.in_(discovered_directories)
+        if discovered_directories is not None
+        else _root_filter(normalize_path(root))
+    )
     records = MultimediaFile.query.filter(
         MultimediaFile.id.in_(file_ids),
-        _root_filter(normalize_path(root)),
+        scope_filter,
         MultimediaFile.media_type == 'image',
         MultimediaFile.status == 'indexed',
     ).all()
@@ -90,23 +113,42 @@ def recover_expired_visual_jobs() -> int:
     now = datetime.utcnow()
     query = MultimediaVisualJob.query.filter(
         MultimediaVisualJob.status.in_(('pending', 'running')),
-        MultimediaVisualJob.lease_expires_at.isnot(None),
-        MultimediaVisualJob.lease_expires_at <= now,
     )
     with _worker_registry_lock:
         active_worker_ids = tuple(_active_worker_ids)
-    if active_worker_ids:
-        query = query.filter(~MultimediaVisualJob.id.in_(active_worker_ids))
-    expired_jobs = query.all()
-    for job in expired_jobs:
+    lost_jobs = [
+        job for job in query.all()
+        if job.id not in active_worker_ids
+    ]
+    for job in lost_jobs:
         release_operation_lock(job.scan_token)
-    recovered = query.update({
-        'status': 'interrupted',
-        'active_lock': None,
-        'lease_expires_at': None,
-        'updated_at': now,
-    }, synchronize_session=False)
-    db.session.commit()
+    if lost_jobs:
+        recovered = MultimediaVisualJob.query.filter(
+            MultimediaVisualJob.id.in_([job.id for job in lost_jobs]),
+            MultimediaVisualJob.status.in_(('pending', 'running')),
+        ).update({
+            'status': 'interrupted',
+            'active_lock': None,
+            'lease_expires_at': None,
+            'worker_pid': None,
+            'phase': 'worker_lost',
+            'updated_at': now,
+        }, synchronize_session=False)
+    else:
+        recovered = 0
+    if lost_jobs:
+        db.session.commit()
+    else:
+        db.session.rollback()
+    for job in lost_jobs:
+        record_worker_event(
+            'visual',
+            job.id,
+            'worker_lost',
+            'worker_lost',
+            message='No se encontró el worker registrado; progreso persistido conservado.',
+            worker_pid=job.worker_pid,
+        )
     return recovered
 
 
@@ -115,16 +157,24 @@ def create_visual_job(
     file_ids: list | None = None,
     force_reanalysis: bool = False,
     operation_root: Path | None = None,
+    discovered_directories: list[str] | None = None,
+    discovery_root_id: int | None = None,
+    discovery_generation: int | None = None,
+    discovery_folder_id: int | None = None,
 ) -> MultimediaVisualJob:
     recover_expired_visual_jobs()
     root = normalize_root(str(root))
     root_path = normalize_path(root)
     selection = (
-        _validate_selected_files(root, file_ids)
+        _validate_selected_files(root, file_ids, discovered_directories)
         if file_ids is not None
         else None
     )
-    total = _candidate_query(root_path, selection).count()
+    total = _candidate_query(
+        root_path,
+        selection,
+        discovered_directories,
+    ).count()
     if not total:
         raise ValueError('No hay archivos de imagen indexados para analizar.')
 
@@ -134,6 +184,9 @@ def create_visual_job(
         selection_json=json.dumps(selection) if selection is not None else None,
         force_reanalysis=force_reanalysis,
         algorithm_version=VISUAL_HASH_VERSION,
+        discovery_root_id=discovery_root_id,
+        discovery_generation=discovery_generation,
+        discovery_folder_id=discovery_folder_id,
         active_lock='visual',
         scan_token=str(uuid.uuid4()),
         status='pending',
@@ -158,9 +211,26 @@ def create_visual_job(
 
 def _job_payload(job: MultimediaVisualJob) -> dict:
     serialize = lambda value: value.isoformat() if value else None
+    worker_alive = is_visual_worker_active(job.id)
+    display_status = job.status
+    if job.status == 'running' and not worker_alive:
+        display_status = 'worker_lost'
+    elif (
+        job.status == 'running'
+        and worker_alive
+        and job.checkpoint_at
+        and (datetime.utcnow() - job.checkpoint_at).total_seconds() >= 900
+    ):
+        display_status = 'stalled'
+    elif job.status == 'interrupted':
+        display_status = 'worker_lost'
+    elif job.status == 'failed':
+        display_status = 'error'
+    activity = get_worker_events('visual', job.id)
     return {
         'id': job.id,
-        'status': job.status,
+        'status': display_status,
+        'persisted_status': job.status,
         'algorithm_version': job.algorithm_version,
         'force_reanalysis': job.force_reanalysis,
         'files_total': job.files_total,
@@ -174,6 +244,26 @@ def _job_payload(job: MultimediaVisualJob) -> dict:
         'started_at': serialize(job.started_at),
         'finished_at': serialize(job.finished_at),
         'lease_expires_at': serialize(job.lease_expires_at),
+        'worker_pid': job.worker_pid or next(
+            (
+                event.get('worker_pid')
+                for event in reversed(activity)
+                if event.get('worker_pid') is not None
+            ),
+            None,
+        ),
+        'worker_alive': worker_alive,
+        'phase': job.phase,
+        'current_item': job.current_item,
+        'heartbeat_at': serialize(job.heartbeat_at),
+        'checkpoint_at': serialize(job.checkpoint_at),
+        'activity': activity,
+        'no_progress_observed': (
+            worker_alive
+            and job.checkpoint_at is not None
+            and (datetime.utcnow() - job.checkpoint_at).total_seconds() >= 120
+        ),
+        'resumable': display_status in ('worker_lost', 'error'),
     }
 
 
@@ -181,6 +271,11 @@ def get_visual_job(job_id: int) -> dict | None:
     recover_expired_visual_jobs()
     job = MultimediaVisualJob.query.get(job_id)
     return _job_payload(job) if job is not None else None
+
+
+def is_visual_worker_active(job_id: int) -> bool:
+    with _worker_registry_lock:
+        return job_id in _active_worker_ids
 
 
 def resume_visual_job(
@@ -218,6 +313,10 @@ def resume_visual_job(
     job.scan_token = str(uuid.uuid4())
     job.lease_expires_at = now + timedelta(seconds=VISUAL_LEASE_SECONDS)
     job.updated_at = now
+    job.phase = 'waiting_for_worker'
+    job.current_item = None
+    job.worker_pid = None
+    job.heartbeat_at = now
     job.finished_at = None
     try:
         release_operation_lock(previous_token)
@@ -285,14 +384,47 @@ def run_visual_job(app, job_id: int) -> None:
         selection = json.loads(job.selection_json) if job.selection_json else None
         force_reanalysis = job.force_reanalysis
         batch_size = max(1, int(app.config.get('VISUAL_JOB_BATCH_SIZE', 25)))
+        job.worker_pid = os.getpid()
+        job.phase = 'preparing'
+        job.current_item = None
+        job.heartbeat_at = now
+        job.checkpoint_at = now
+        db.session.commit()
+        record_worker_event('visual', job_id, 'started', 'preparing')
 
         try:
+            discovered_directories = None
+            source_fields = (
+                job.discovery_root_id,
+                job.discovery_generation,
+                job.discovery_folder_id,
+            )
+            if any(value is not None for value in source_fields):
+                if any(value is None for value in source_fields):
+                    raise ValueError(
+                        'El origen de descubrimiento del trabajo está incompleto.'
+                    )
+                from app.services.multimedia_discovery_sources import (
+                    get_discovery_source_by_id,
+                )
+
+                source = get_discovery_source_by_id(*source_fields)
+                if normalize_path(Path(source['folder'].path)) != normalize_path(root):
+                    raise ValueError(
+                        'El origen del trabajo ya no coincide con su descubrimiento.'
+                    )
+                discovered_directories = source['paths']
             root = normalize_root(str(root))
+            job.phase = 'visual_analysis'
+            job.heartbeat_at = datetime.utcnow()
+            db.session.commit()
+            record_worker_event('visual', job_id, 'phase', 'visual_analysis')
             while True:
                 _require_lease(job_id, scan_token)
                 rows = _candidate_query(
                     normalize_path(root),
                     selection,
+                    discovered_directories,
                 ).filter(
                     MultimediaFile.id > job.last_file_id
                 ).order_by(MultimediaFile.id).limit(batch_size).all()
@@ -302,6 +434,18 @@ def run_visual_job(app, job_id: int) -> None:
                 for record in rows:
                     current_job = _require_lease(job_id, scan_token)
                     file_path = Path(record.path)
+                    current_job.current_item = record.path
+                    current_job.phase = 'analyzing_image'
+                    current_job.heartbeat_at = datetime.utcnow()
+                    db.session.commit()
+                    if current_job.files_processed + current_job.files_skipped == 0:
+                        record_worker_event(
+                            'visual',
+                            job_id,
+                            'item_started',
+                            'analyzing_image',
+                            item=record.path,
+                        )
                     try:
                         if not file_path.is_absolute():
                             raise ValueError('La ruta del inventario no es absoluta.')
@@ -364,15 +508,39 @@ def run_visual_job(app, job_id: int) -> None:
                     current_job = _require_lease(job_id, scan_token)
                     current_job.last_file_id = record.id
                     current_job.last_filename = record.filename
+                    current_job.current_item = None
+                    current_job.phase = 'checkpoint'
                     current_job.updated_at = datetime.utcnow()
+                    current_job.heartbeat_at = current_job.updated_at
+                    current_job.checkpoint_at = current_job.updated_at
                     current_job.lease_expires_at = (
                         current_job.updated_at
                         + timedelta(seconds=VISUAL_LEASE_SECONDS)
                     )
                     db.session.commit()
+                    if (
+                        current_job.files_processed + current_job.files_skipped
+                        == 1
+                        or record.id % 25 == 0
+                    ):
+                        record_worker_event(
+                            'visual',
+                            job_id,
+                            'checkpoint',
+                            'checkpoint',
+                            item=record.path,
+                            message='{} elementos completados'.format(
+                                current_job.files_processed
+                                + current_job.files_skipped
+                            ),
+                        )
                     job.last_file_id = record.id
 
             current_job = _require_lease(job_id, scan_token)
+            current_job.phase = 'finalizing'
+            current_job.heartbeat_at = datetime.utcnow()
+            db.session.commit()
+            record_worker_event('visual', job_id, 'phase', 'finalizing')
             current_job.status = (
                 'completed_with_errors'
                 if current_job.files_with_errors
@@ -382,12 +550,25 @@ def run_visual_job(app, job_id: int) -> None:
             current_job.lease_expires_at = None
             current_job.finished_at = datetime.utcnow()
             current_job.updated_at = current_job.finished_at
+            current_job.phase = 'completed'
+            current_job.current_item = None
+            current_job.heartbeat_at = current_job.finished_at
+            current_job.checkpoint_at = current_job.finished_at
+            current_job.worker_pid = None
             release_operation_lock(scan_token)
             db.session.commit()
+            record_worker_event('visual', job_id, 'completed', 'completed')
         except VisualWorkerLeaseLost as exc:
             db.session.rollback()
             logger.info('Se detuvo el análisis visual %s: %s', job_id, exc)
         except Exception as exc:
+            record_worker_event(
+                'visual',
+                job_id,
+                'error',
+                'worker_exception',
+                message=traceback.format_exc()[-12000:],
+            )
             db.session.rollback()
             logger.exception('Error ejecutando el análisis visual %s', job_id)
             failed_job = MultimediaVisualJob.query.get(job_id)
@@ -401,9 +582,20 @@ def run_visual_job(app, job_id: int) -> None:
                 failed_job.lease_expires_at = None
                 failed_job.finished_at = datetime.utcnow()
                 failed_job.updated_at = failed_job.finished_at
+                failed_job.phase = 'failed'
+                failed_job.heartbeat_at = failed_job.finished_at
+                failed_job.worker_pid = None
                 failed_job.error_message = _safe_error(exc, root, root)
                 release_operation_lock(scan_token)
                 db.session.commit()
+                record_worker_event(
+                    'visual',
+                    job_id,
+                    'error',
+                    'failed',
+                    item=failed_job.current_item,
+                    message=failed_job.error_message,
+                )
 
 
 def start_visual_thread(app, job_id: int) -> None:

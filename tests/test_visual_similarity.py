@@ -12,7 +12,13 @@ from PIL import Image, ImageDraw
 from sqlalchemy import inspect
 
 from app import create_app, db
-from app.models.multimedia import MultimediaFile, MultimediaVisualJob
+from app.models.multimedia import (
+    MultimediaDiscoveryJob,
+    MultimediaFile,
+    MultimediaFolder,
+    MultimediaVisualJob,
+)
+from app.services.multimedia_folder_discovery import register_discovery_root
 from app.services.visual_hashing import (
     VISUAL_HASH_VERSION,
     compute_visual_hashes,
@@ -54,6 +60,32 @@ class VisualSimilarityTestCase(unittest.TestCase):
         TestConfig.VISUAL_SIMILARITY_THRESHOLDS = THRESHOLDS
         self.config = TestConfig
         self.app = create_app(TestConfig)
+        with self.app.app_context():
+            root = register_discovery_root(str(self.root))
+            root.discovery_generation = 1
+            root.active_generation = 1
+            root.availability_status = 'available'
+            db.session.add(MultimediaDiscoveryJob(
+                root_id=root.id,
+                generation=1,
+                scan_token='test-visual-discovery-{}'.format(root.id),
+                status='completed',
+                include_subfolders=False,
+                folders_total=1,
+                folders_processed=1,
+                file_manifest_version=1,
+            ))
+            db.session.add(MultimediaFolder(
+                root_id=root.id,
+                parent_id=None,
+                path=os.path.normcase(os.path.normpath(str(self.root))),
+                relative_path='',
+                name=root.label,
+                discovery_status='completed',
+                discovery_generation=1,
+            ))
+            db.session.commit()
+            self.discovery_root_id = root.id
         self.client = self.app.test_client()
 
     def tearDown(self):
@@ -360,7 +392,8 @@ class VisualSimilarityTestCase(unittest.TestCase):
         response = self.client.post(
             '/photos/api/inventory/visual/jobs',
             json={
-                'folder_path': str(self.root.resolve()),
+                'root_id': self.discovery_root_id,
+                'relative_path': '',
                 'file_ids': [selected_id],
             },
         )
@@ -398,14 +431,16 @@ class VisualSimilarityTestCase(unittest.TestCase):
         bad_selection = self.client.post(
             '/photos/api/inventory/visual/jobs',
             json={
-                'folder_path': str(self.root.resolve()),
+                'root_id': self.discovery_root_id,
+                'relative_path': '',
                 'file_ids': [outside_id],
             },
         )
         bad_force = self.client.post(
             '/photos/api/inventory/visual/jobs',
             json={
-                'folder_path': str(self.root.resolve()),
+                'root_id': self.discovery_root_id,
+                'relative_path': '',
                 'force_reanalysis': 'true',
             },
         )
@@ -426,7 +461,8 @@ class VisualSimilarityTestCase(unittest.TestCase):
         response = self.client.post(
             '/photos/api/inventory/visual/jobs',
             json={
-                'folder_path': str(self.root.resolve()),
+                'root_id': self.discovery_root_id,
+                'relative_path': '',
                 'file_ids': [file_id],
             },
         )

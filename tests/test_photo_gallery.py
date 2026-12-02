@@ -27,6 +27,7 @@ class PhotoGalleryTestCase(unittest.TestCase):
         Image.new('RGB', (40, 30), 'red').save(self.root / 'root-photo.png')
         Image.new('RGB', (20, 15), 'blue').save(self.child / 'child-photo.png')
         (self.root / 'raw-photo.cr2').write_bytes(b'test RAW file')
+        (self.root / 'clip.mp4').write_bytes(b'test video')
         (self.empty / 'notes.txt').write_text('not a multimedia file')
 
         class TestConfig(Config):
@@ -77,6 +78,36 @@ class PhotoGalleryTestCase(unittest.TestCase):
                 self.app.logger.removeHandler(handler)
                 handler.close()
         self.temp_dir.cleanup()
+
+    def test_legacy_scanner_url_redirects_to_content_analysis(self):
+        response = self.client.get('/photos/scanner')
+
+        self.assertEqual(response.status_code, 302)
+        self.assertEqual(response.headers['Location'], '/fotos')
+
+    def test_photos_hub_has_one_analyzer_and_preserves_summary_history(self):
+        response = self.client.get('/photos/hub')
+
+        self.assertEqual(response.status_code, 200)
+        self.assertIn(b'Analizar contenido multimedia', response.data)
+        self.assertIn(b'Resumen de Archivos Multimedia', response.data)
+        self.assertNotIn(b'Scanner de Archivos Multimedia', response.data)
+
+    def test_content_analysis_respects_selected_file_types(self):
+        page = self.client.get('/fotos')
+        self.assertEqual(page.status_code, 200)
+        self.assertIn(b'id="analysisImages"', page.data)
+
+        response = self.client.post('/scan-progress', json={
+            'folder_path': str(self.root),
+            'scan_subdirs': True,
+            'file_types': ['videos'],
+        })
+
+        self.assertEqual(response.status_code, 200)
+        body = response.get_data(as_text=True)
+        self.assertIn('"image": 0', body)
+        self.assertIn('"video": 1', body)
 
     def test_detail_links_to_gallery_and_gallery_is_limited_to_selected_folder(self):
         detail = self.client.get(

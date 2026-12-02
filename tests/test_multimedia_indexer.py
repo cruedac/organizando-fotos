@@ -15,14 +15,26 @@ from sqlalchemy import inspect, text
 
 from app import create_app, db
 from app.models.multimedia import (
+    MultimediaDuplicateReview,
+    MultimediaDiscoveryJob,
+    MultimediaDiscoveredFile,
     MultimediaFile,
+    MultimediaFolder,
     MultimediaIndexJob,
     MultimediaOperationLock,
+    MultimediaRoot,
+)
+from app.services.multimedia_folder_discovery import (
+    create_discovery_job,
+    register_discovery_root,
+    run_discovery_job,
 )
 from app.services.multimedia_indexer import (
+    DiscoveryManifestError,
     calculate_sha256,
     create_index_job,
     get_duplicate_groups,
+    _iter_discovered_files,
     normalize_root,
     recover_expired_index_jobs,
     resume_index_job,
@@ -49,6 +61,11 @@ class MultimediaIndexerTestCase(unittest.TestCase):
         TestConfig.TESTING = True
         self.test_config = TestConfig
         self.app = create_app(TestConfig)
+        with self.app.app_context():
+            self.discovery_root_id = register_discovery_root(
+                str(self.root),
+                include_subfolders=True,
+            ).id
         self.client = self.app.test_client()
 
     def tearDown(self):
@@ -67,25 +84,83 @@ class MultimediaIndexerTestCase(unittest.TestCase):
                 handler.close()
         self.temp_dir.cleanup()
 
-    def run_index(self, force_rehash=False):
+    def discover(self, include_subfolders=None):
+        with self.app.app_context():
+            root = MultimediaRoot.query.get(self.discovery_root_id)
+            if (
+                include_subfolders is not None
+                and root.include_subfolders != include_subfolders
+            ):
+                root.include_subfolders = include_subfolders
+                db.session.commit()
+            discovery = create_discovery_job(root.id)
+            discovery_id = discovery.id
+        run_discovery_job(self.app, discovery_id)
+        with self.app.app_context():
+            discovery = MultimediaDiscoveryJob.query.get(discovery_id)
+            self.assertEqual(discovery.status, 'completed')
+            self.assertEqual(discovery.file_manifest_version, 1)
+            root_folder = MultimediaFolder.query.filter_by(
+                root_id=discovery.root_id,
+                discovery_generation=discovery.generation,
+                parent_id=None,
+            ).one()
+            return {
+                'root_id': discovery.root_id,
+                'generation': discovery.generation,
+                'folder_id': root_folder.id,
+            }
+
+    def create_job_from_source(self, source, force_rehash=False, root=None):
         with self.app.app_context():
             job = create_index_job(
-                self.root.resolve(),
-                force_rehash=force_rehash
+                root or self.root.resolve(),
+                force_rehash=force_rehash,
+                discovery_root_id=source['root_id'],
+                discovery_generation=source['generation'],
+                discovery_folder_id=source['folder_id'],
             )
-            job_id = job.id
+            return job.id
+
+    def run_index_from_source(self, source, force_rehash=False, root=None):
+        job_id = self.create_job_from_source(
+            source,
+            force_rehash=force_rehash,
+            root=root,
+        )
         run_index_job(self.app, job_id)
         with self.app.app_context():
             job = MultimediaIndexJob.query.get(job_id)
             return job_id, job.status, job.files_found, job.files_processed, job.files_skipped
 
+    def run_index(self, force_rehash=False, include_subfolders=None):
+        source = self.discover(include_subfolders=include_subfolders)
+        return self.run_index_from_source(source, force_rehash=force_rehash)
+
     def test_only_one_inventory_job_can_be_active(self):
-        other_root = self.temp_path / 'other-media'
-        other_root.mkdir()
-        with self.app.app_context():
-            create_index_job(self.root.resolve())
-            with self.assertRaises(RuntimeError):
-                create_index_job(other_root.resolve())
+        source = self.discover()
+        job_id = self.create_job_from_source(source)
+        started = threading.Event()
+        release = threading.Event()
+        finished = threading.Event()
+
+        def blocked_worker(app, worker_job_id):
+            started.set()
+            release.wait(2)
+            finished.set()
+
+        try:
+            with patch(
+                'app.services.multimedia_indexer.run_index_job',
+                side_effect=blocked_worker,
+            ):
+                start_index_thread(self.app, job_id)
+                self.assertTrue(started.wait(2))
+                with self.assertRaises(RuntimeError):
+                    self.create_job_from_source(source)
+        finally:
+            release.set()
+            self.assertTrue(finished.wait(2))
 
     def test_new_file_hash_metadata_and_original_are_preserved(self):
         image_path = self.root / 'image.jpg'
@@ -109,6 +184,79 @@ class MultimediaIndexerTestCase(unittest.TestCase):
             self.assertEqual(MultimediaOperationLock.query.count(), 0)
         self.assertEqual(image_path.read_bytes(), original_bytes)
         self.assertEqual(image_path.stat().st_mtime_ns, original_mtime)
+
+    def test_hashing_uses_only_the_completed_manifest(self):
+        discovered_path = self.root / 'discovered.mp3'
+        discovered_path.write_bytes(b'discovered content')
+        source = self.discover()
+        added_later = self.root / 'added-after-discovery.mp3'
+        added_later.write_bytes(b'not in this inventory job')
+        job_id = self.create_job_from_source(source)
+
+        with patch(
+            'app.services.multimedia_indexer.os.walk',
+            side_effect=AssertionError('SHA-256 must not call os.walk'),
+        ), patch(
+            'app.services.multimedia_indexer.os.scandir',
+            side_effect=AssertionError('SHA-256 must not enumerate directories'),
+        ):
+            run_index_job(self.app, job_id)
+
+        with self.app.app_context():
+            job = MultimediaIndexJob.query.get(job_id)
+            self.assertEqual(job.status, 'completed')
+            self.assertEqual(job.files_found, 1)
+            self.assertEqual(
+                {record.filename for record in MultimediaFile.query.all()},
+                {'discovered.mp3'},
+            )
+
+    def test_manifest_version_and_completeness_are_required(self):
+        (self.root / 'manifested.mp3').write_bytes(b'manifested content')
+        source = self.discover()
+        with self.app.app_context():
+            discovery = MultimediaDiscoveryJob.query.filter_by(
+                root_id=source['root_id'],
+                generation=source['generation'],
+            ).one()
+            discovery.file_manifest_version = 0
+            db.session.commit()
+
+        with self.assertRaisesRegex(DiscoveryManifestError, 'versión 1'):
+            self.create_job_from_source(source)
+
+        with self.app.app_context():
+            discovery = MultimediaDiscoveryJob.query.filter_by(
+                root_id=source['root_id'],
+                generation=source['generation'],
+            ).one()
+            discovery.file_manifest_version = 1
+            MultimediaDiscoveredFile.query.filter_by(
+                root_id=source['root_id'],
+                discovery_generation=source['generation'],
+            ).delete()
+            db.session.commit()
+
+        with self.assertRaisesRegex(DiscoveryManifestError, 'incompleto'):
+            self.create_job_from_source(source)
+
+    def test_selected_nonrecursive_scope_excludes_undiscovered_subfolders(self):
+        (self.root / 'direct.mp3').write_bytes(b'direct content')
+        child = self.root / 'child'
+        child.mkdir()
+        (child / 'nested.mp3').write_bytes(b'nested content')
+
+        _, status, found, processed, skipped = self.run_index(
+            include_subfolders=False
+        )
+
+        self.assertEqual(status, 'completed')
+        self.assertEqual((found, processed, skipped), (1, 1, 0))
+        with self.app.app_context():
+            self.assertEqual(
+                {record.filename for record in MultimediaFile.query.all()},
+                {'direct.mp3'},
+            )
 
     def test_duplicate_groups_use_hash_and_same_names_can_have_different_content(self):
         first_dir = self.root / 'first'
@@ -192,6 +340,42 @@ class MultimediaIndexerTestCase(unittest.TestCase):
             self.assertEqual(record.status, 'error')
             self.assertIsNone(record.sha256)
 
+    def test_reindexing_changed_content_invalidates_visual_results(self):
+        file_path = self.root / 'visual-change.mp3'
+        file_path.write_bytes(b'old content')
+        self.run_index()
+        with self.app.app_context():
+            record = MultimediaFile.query.one()
+            record.visual_phash = 'a' * 16
+            record.visual_dhash = 'b' * 16
+            record.visual_algorithm_version = 1
+            record.visual_status = 'indexed'
+            record.visual_analyzed_at = datetime.utcnow()
+            record.visual_signature = 'old-signature'
+            record.visual_error = 'old error'
+            db.session.commit()
+
+        source = self.discover()
+        file_path.write_bytes(b'new content')
+        os.utime(
+            file_path,
+            ns=(
+                file_path.stat().st_atime_ns,
+                file_path.stat().st_mtime_ns + 2_000_000,
+            ),
+        )
+        self.run_index_from_source(source)
+
+        with self.app.app_context():
+            record = MultimediaFile.query.one()
+            self.assertIsNone(record.visual_phash)
+            self.assertIsNone(record.visual_dhash)
+            self.assertIsNone(record.visual_algorithm_version)
+            self.assertIsNone(record.visual_status)
+            self.assertIsNone(record.visual_analyzed_at)
+            self.assertIsNone(record.visual_signature)
+            self.assertIsNone(record.visual_error)
+
     def test_changed_file_is_rehashed(self):
         file_path = self.root / 'changed.jpg'
         file_path.write_bytes(b'first')
@@ -199,55 +383,133 @@ class MultimediaIndexerTestCase(unittest.TestCase):
         with self.app.app_context():
             original_hash = MultimediaFile.query.one().sha256
 
+        source = self.discover()
         file_path.write_bytes(b'other')
         os.utime(file_path, ns=(file_path.stat().st_atime_ns, file_path.stat().st_mtime_ns + 2_000_000))
-        self.run_index()
+        self.run_index_from_source(source)
 
         with self.app.app_context():
             updated = MultimediaFile.query.one()
             self.assertNotEqual(updated.sha256, original_hash)
             self.assertEqual(updated.sha256, hashlib.sha256(b'other').hexdigest())
 
-    def test_disappeared_file_is_marked_missing_not_deleted(self):
+    def test_disappeared_file_stays_error_until_discovery_confirms_absence(self):
         file_path = self.root / 'vanished.mp3'
         file_path.write_bytes(b'audio bytes')
         self.run_index()
+        with self.app.app_context():
+            record = MultimediaFile.query.one()
+            db.session.add(MultimediaDuplicateReview(
+                file_id=record.id,
+                sha256=record.sha256,
+                decision='keep',
+            ))
+            db.session.commit()
+
+        source = self.discover()
         file_path.unlink()
+        _, status, _, _, _ = self.run_index_from_source(source)
+
+        self.assertEqual(status, 'completed_with_errors')
+        with self.app.app_context():
+            record = MultimediaFile.query.one()
+            self.assertEqual(record.status, 'error')
+            self.assertEqual(record.sha256, hashlib.sha256(b'audio bytes').hexdigest())
+            self.assertEqual(MultimediaDuplicateReview.query.count(), 1)
+
         self.run_index()
 
         with self.app.app_context():
             record = MultimediaFile.query.one()
             self.assertEqual(record.status, 'missing')
-            self.assertEqual(record.sha256, hashlib.sha256(b'audio bytes').hexdigest())
+            self.assertEqual(MultimediaDuplicateReview.query.count(), 0)
 
-    def test_incomplete_directory_scan_does_not_mark_files_missing(self):
-        file_path = self.root / 'still-present.mp3'
+    def test_nas_disconnect_during_hash_does_not_mark_file_missing(self):
+        file_path = self.root / 'nas-file.mp3'
         file_path.write_bytes(b'audio bytes')
         self.run_index()
+        with self.app.app_context():
+            record = MultimediaFile.query.one()
+            original_hash = record.sha256
+            db.session.add(MultimediaDuplicateReview(
+                file_id=record.id,
+                sha256=record.sha256,
+                decision='keep',
+            ))
+            db.session.commit()
 
-        def incomplete_walk(root, extension_types, on_walk_error, on_directory):
-            on_directory()
-            on_walk_error(PermissionError('directory is temporarily inaccessible'))
-            return iter(())
-
+        source = self.discover()
         with patch(
-            'app.services.multimedia_indexer._iter_files',
-            side_effect=incomplete_walk
+            'app.services.multimedia_indexer.calculate_sha256',
+            side_effect=FileNotFoundError('network share unavailable'),
         ):
-            _, status, _, _, _ = self.run_index()
+            _, status, _, _, _ = self.run_index_from_source(
+                source,
+                force_rehash=True,
+            )
 
         self.assertEqual(status, 'completed_with_errors')
         with self.app.app_context():
             record = MultimediaFile.query.one()
-            self.assertEqual(record.status, 'indexed')
+            self.assertEqual(record.status, 'error')
+            self.assertEqual(record.sha256, original_hash)
+            self.assertEqual(MultimediaDuplicateReview.query.count(), 1)
+
+    def test_completed_scope_marks_previously_indexed_absent_files_missing(self):
+        file_path = self.root / 'removed-before-discovery.mp3'
+        file_path.write_bytes(b'old audio')
+        self.run_index()
+        file_path.unlink()
+
+        _, status, found, processed, skipped = self.run_index()
+
+        self.assertEqual(status, 'completed')
+        self.assertEqual((found, processed, skipped), (0, 0, 0))
+        with self.app.app_context():
+            record = MultimediaFile.query.one()
+            self.assertEqual(record.status, 'missing')
+            self.assertEqual(record.sha256, hashlib.sha256(b'old audio').hexdigest())
+
+    def test_interrupted_manifest_processing_does_not_mark_files_missing(self):
+        (self.root / 'first.mp3').write_bytes(b'first audio')
+        (self.root / 'second.mp3').write_bytes(b'second audio')
+        self.run_index()
+        source = self.discover()
+        job_id = self.create_job_from_source(source)
+        original_iterator = _iter_discovered_files
+        iterator_calls = []
+
+        def interrupt_after_one(*args, **kwargs):
+            iterator_calls.append(True)
+            iterator = original_iterator(*args, **kwargs)
+            if len(iterator_calls) == 1:
+                yield from iterator
+                return
+            yield next(iterator)
+            raise OSError('simulated manifest processing interruption')
+
+        with patch(
+            'app.services.multimedia_indexer._iter_discovered_files',
+            side_effect=interrupt_after_one,
+        ):
+            run_index_job(self.app, job_id)
+
+        with self.app.app_context():
+            job = MultimediaIndexJob.query.get(job_id)
+            self.assertEqual(job.status, 'failed')
+            self.assertEqual(
+                {record.status for record in MultimediaFile.query.all()},
+                {'indexed'},
+            )
 
     def test_disconnected_root_does_not_mark_existing_files_missing(self):
         file_path = self.root / 'still-on-nas.mp3'
         file_path.write_bytes(b'network file')
-        self.run_index()
+        source = self.discover()
+        self.run_index_from_source(source)
         self.root.rename(self.temp_path / 'media-disconnected')
 
-        _, status, _, _, _ = self.run_index()
+        _, status, _, _, _ = self.run_index_from_source(source)
 
         self.assertEqual(status, 'failed')
         with self.app.app_context():
@@ -324,10 +586,12 @@ class MultimediaIndexerTestCase(unittest.TestCase):
 
     def test_job_api_starts_and_persists_progress(self):
         (self.root / 'api.jpg').write_bytes(b'api image bytes')
+        self.discover()
         response = self.client.post(
             '/photos/api/inventory/jobs',
             json={
-                'folder_path': str(self.root.resolve()),
+                'root_id': self.discovery_root_id,
+                'relative_path': '',
                 'force_rehash': True,
             }
         )
@@ -358,7 +622,8 @@ class MultimediaIndexerTestCase(unittest.TestCase):
         invalid_flag_response = self.client.post(
             '/photos/api/inventory/jobs',
             json={
-                'folder_path': str(self.root.resolve()),
+                'root_id': self.discovery_root_id,
+                'relative_path': '',
                 'force_rehash': 'yes',
             }
         )
@@ -370,12 +635,13 @@ class MultimediaIndexerTestCase(unittest.TestCase):
 
     def test_interrupted_job_can_be_resumed(self):
         (self.root / 'resume.mp3').write_bytes(b'resume me')
+        source = self.discover()
+        job_id = self.create_job_from_source(source)
         with self.app.app_context():
-            job = create_index_job(self.root.resolve())
+            job = MultimediaIndexJob.query.get(job_id)
             job.status = 'interrupted'
             job.active_lock = None
             db.session.commit()
-            job_id = job.id
 
         response = self.client.post(
             '/photos/api/inventory/jobs/{}/resume'.format(job_id)
@@ -463,18 +729,23 @@ class MultimediaIndexerTestCase(unittest.TestCase):
     def test_hash_committed_before_interruption_is_reused_after_restart(self):
         file_path = self.root / 'committed-before-restart.mp3'
         file_path.write_bytes(b'keep this calculated hash')
-        with self.app.app_context():
-            job = create_index_job(self.root.resolve())
-            job_id = job.id
+        source = self.discover()
+        job_id = self.create_job_from_source(source)
+        original_iterator = _iter_discovered_files
+        iterator_calls = []
 
-        def interrupt_after_one_file(root, extension_types, on_walk_error, on_directory):
-            on_directory()
-            yield file_path, 'audio'
+        def interrupt_after_one(*args, **kwargs):
+            iterator_calls.append(True)
+            iterator = original_iterator(*args, **kwargs)
+            if len(iterator_calls) == 1:
+                yield from iterator
+                return
+            yield next(iterator)
             raise SystemExit('simulated process restart')
 
         with patch(
-            'app.services.multimedia_indexer._iter_files',
-            side_effect=interrupt_after_one_file
+            'app.services.multimedia_indexer._iter_discovered_files',
+            side_effect=interrupt_after_one,
         ):
             with self.assertRaises(SystemExit):
                 run_index_job(self.app, job_id)
@@ -573,12 +844,13 @@ class MultimediaIndexerTestCase(unittest.TestCase):
         release = threading.Event()
         finished = threading.Event()
 
+        source = self.discover()
+        job_id = self.create_job_from_source(source)
         with self.app.app_context():
-            job = create_index_job(self.root.resolve())
+            job = MultimediaIndexJob.query.get(job_id)
             job.status = 'running'
             job.lease_expires_at = datetime.utcnow() - timedelta(seconds=1)
             db.session.commit()
-            job_id = job.id
 
         def blocked_worker(app, worker_job_id):
             started.set()

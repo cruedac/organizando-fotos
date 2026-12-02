@@ -3,13 +3,16 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import ntpath
 import os
+import re
 import threading
 import time
+import traceback
 import uuid
 from datetime import datetime, timedelta
-from pathlib import Path
-from typing import Callable, Dict, Iterable, Optional, Tuple
+from pathlib import Path, PureWindowsPath
+from typing import Callable, Dict, Iterable, Optional
 
 import rawpy
 from PIL import Image, UnidentifiedImageError
@@ -19,6 +22,7 @@ from sqlalchemy.exc import IntegrityError
 from app import db
 from app.models.database import FileType
 from app.models.multimedia import (
+    MultimediaDiscoveredFile,
     MultimediaDuplicateReview,
     MultimediaFile,
     MultimediaIndexJob,
@@ -27,11 +31,18 @@ from app.services.multimedia_operation_lock import (
     acquire_operation_lock,
     release_operation_lock,
 )
+from app.services.multimedia_worker_activity import (
+    get_worker_events,
+    record_worker_event,
+)
 from app.services.media_metadata import read_image_metadata
 
 HASH_BLOCK_SIZE = 1024 * 1024
 LEASE_SECONDS = 300
 HEARTBEAT_INTERVAL = 30
+MANIFEST_QUERY_BATCH_SIZE = 200
+MANIFEST_FOLDER_BATCH_SIZE = 400
+_SHA256_RE = re.compile(r'^[0-9a-f]{64}$')
 logger = logging.getLogger(__name__)
 _worker_registry_lock = threading.Lock()
 _active_worker_ids = set()
@@ -199,63 +210,303 @@ def _media_extensions() -> Dict[str, str]:
     }
 
 
+class DiscoveryManifestError(RuntimeError):
+    """Raised when an inventory job has no complete current file manifest."""
+
+
+def _manifest_path(value: str) -> str:
+    if PureWindowsPath(value).is_absolute() and not Path(value).is_absolute():
+        return ntpath.normcase(ntpath.normpath(value))
+    return normalize_path(Path(value))
+
+
+def _manifest_relative_path(path: str, root_path: str) -> str:
+    if PureWindowsPath(path).is_absolute() and not Path(path).is_absolute():
+        return ntpath.relpath(path, root_path).replace('\\', '/')
+    return os.path.relpath(path, root_path).replace(os.sep, '/')
+
+
+def _iter_discovered_files(
+    root_id: int,
+    generation: int,
+    folder_ids: Iterable[int],
+    extensions: Optional[Iterable[str]] = None,
+):
+    """Read manifest rows in stable, bounded batches without walking folders."""
+    extension_filter = tuple(sorted(set(extensions or ())))
+    ordered_folder_ids = sorted(set(folder_ids))
+    for offset in range(0, len(ordered_folder_ids), MANIFEST_FOLDER_BATCH_SIZE):
+        folder_batch = ordered_folder_ids[
+            offset:offset + MANIFEST_FOLDER_BATCH_SIZE
+        ]
+        last_id = 0
+        while True:
+            query = MultimediaDiscoveredFile.query.filter_by(
+                root_id=root_id,
+                discovery_generation=generation,
+            ).filter(
+                MultimediaDiscoveredFile.folder_id.in_(folder_batch),
+                MultimediaDiscoveredFile.id > last_id,
+            )
+            if extension_filter:
+                query = query.filter(
+                    MultimediaDiscoveredFile.extension.in_(extension_filter)
+                )
+            elif extensions is not None:
+                return
+            batch = query.order_by(
+                MultimediaDiscoveredFile.id
+            ).limit(MANIFEST_QUERY_BATCH_SIZE).all()
+            if not batch:
+                break
+            for record in batch:
+                yield record
+            last_id = batch[-1].id
+
+
+def _validate_discovery_manifest(
+    root: Path,
+    discovery_root_id: Optional[int],
+    discovery_generation: Optional[int],
+    discovery_folder_id: Optional[int],
+    *,
+    require_active: bool = True,
+) -> dict:
+    source_fields = (
+        discovery_root_id,
+        discovery_generation,
+        discovery_folder_id,
+    )
+    if any(type(value) is not int for value in source_fields):
+        raise DiscoveryManifestError(
+            'El trabajo SHA-256 debe estar asociado a un descubrimiento '
+            'completado y vigente.'
+        )
+
+    from app.services.multimedia_discovery_sources import (
+        DiscoverySourceError,
+        get_discovery_source_by_id,
+    )
+
+    try:
+        source = get_discovery_source_by_id(*source_fields)
+    except DiscoverySourceError as exc:
+        raise DiscoveryManifestError(str(exc)) from exc
+
+    discovery = source['job']
+    if discovery.status != 'completed':
+        raise DiscoveryManifestError(
+            'El descubrimiento no terminó correctamente. '
+            'Completa un nuevo descubrimiento antes de iniciar SHA-256.'
+        )
+    if discovery.file_manifest_version != 1:
+        raise DiscoveryManifestError(
+            'El descubrimiento no contiene un manifiesto compatible '
+            '(versión 1). Completa un nuevo descubrimiento.'
+        )
+    if (
+        discovery.generation != discovery_generation
+    ):
+        raise DiscoveryManifestError(
+            'El manifiesto pertenece a una generación antigua. '
+            'Selecciona una generación completa.'
+        )
+    if (
+        require_active
+        and source['root'].active_generation != discovery_generation
+    ):
+        raise DiscoveryManifestError(
+            'Solo se pueden iniciar análisis nuevos sobre la generación '
+            'activa del descubrimiento.'
+        )
+    if _manifest_path(source['folder'].path) != _manifest_path(str(root)):
+        raise DiscoveryManifestError(
+            'La carpeta del trabajo no coincide con el alcance del descubrimiento.'
+        )
+
+    folders = source['folders']
+    folder_by_id = {folder.id: folder for folder in folders}
+    folder_ids = sorted(folder_by_id)
+    if not folder_ids:
+        raise DiscoveryManifestError(
+            'El alcance seleccionado no contiene carpetas descubiertas.'
+        )
+
+    extension_types = _media_extensions()
+    files_per_folder = {folder_id: 0 for folder_id in folder_ids}
+    manifest_count = 0
+    media_count = 0
+    for record in _iter_discovered_files(
+        discovery_root_id,
+        discovery_generation,
+        folder_ids,
+    ):
+        folder = folder_by_id.get(record.folder_id)
+        if folder is None:
+            raise DiscoveryManifestError(
+                'El manifiesto contiene un archivo fuera del alcance seleccionado.'
+            )
+        if record.stat_error:
+            raise DiscoveryManifestError(
+                'El manifiesto contiene archivos sin metadatos verificables. '
+                'Completa de nuevo el descubrimiento.'
+            )
+        if (
+            type(record.size_bytes) is not int
+            or record.size_bytes < 0
+            or type(record.mtime_ns) is not int
+            or not record.attempt_token
+        ):
+            raise DiscoveryManifestError(
+                'El manifiesto contiene metadatos incompletos. '
+                'Completa de nuevo el descubrimiento.'
+            )
+        if (
+            not isinstance(record.path, str)
+            or not record.path
+            or not (
+                Path(record.path).is_absolute()
+                or PureWindowsPath(record.path).is_absolute()
+            )
+            or not isinstance(record.filename, str)
+            or not record.filename
+            or not isinstance(record.extension, str)
+            or record.extension != record.extension.lower()
+        ):
+            raise DiscoveryManifestError(
+                'El manifiesto contiene una ruta de archivo no válida.'
+            )
+
+        windows_path = (
+            PureWindowsPath(record.path).is_absolute()
+            and not Path(record.path).is_absolute()
+        )
+        parent_path = (
+            ntpath.dirname(record.path)
+            if windows_path
+            else os.path.dirname(record.path)
+        )
+        basename = (
+            ntpath.basename(record.path)
+            if windows_path
+            else os.path.basename(record.path)
+        )
+        expected_relative = _manifest_relative_path(
+            record.path,
+            source['root'].root_path,
+        )
+        if (
+            _manifest_path(parent_path) != _manifest_path(folder.path)
+            or basename != record.filename
+            or record.relative_path.replace('\\', '/') != expected_relative
+            or PureWindowsPath(record.filename).suffix.lower()
+            != record.extension.lower()
+        ):
+            raise DiscoveryManifestError(
+                'El manifiesto contiene rutas o nombres inconsistentes.'
+            )
+
+        expected_media_type = extension_types.get(record.extension.lower())
+        if record.media_type != expected_media_type:
+            raise DiscoveryManifestError(
+                'Los tipos multimedia del manifiesto ya no coinciden con '
+                'la configuración actual. Completa de nuevo el descubrimiento.'
+            )
+
+        files_per_folder[record.folder_id] += 1
+        manifest_count += 1
+        if expected_media_type:
+            media_count += 1
+
+    expected_count = sum(folder.direct_file_count for folder in folders)
+    if (
+        manifest_count != expected_count
+        or any(
+            files_per_folder[folder.id] != folder.direct_file_count
+            for folder in folders
+        )
+    ):
+        raise DiscoveryManifestError(
+            'El manifiesto está incompleto o no coincide con las carpetas '
+            'descubiertas. Completa de nuevo el descubrimiento.'
+        )
+
+    return {
+        'source': source,
+        'folder_ids': folder_ids,
+        'extension_types': extension_types,
+        'files_found': media_count,
+    }
+
+
 def _is_link_or_junction(path: Path) -> bool:
     is_junction = getattr(path, 'is_junction', None)
     return path.is_symlink() or bool(is_junction and is_junction())
 
 
-def _iter_files(
-    root: Path,
-    extension_types: Dict[str, str],
-    on_walk_error: Callable[[OSError], None],
-    on_directory: Callable[[], None]
-) -> Iterable[Tuple[Path, str]]:
-    """Walk without following any symbolic-link directory or file."""
-    root_path = root.resolve(strict=True)
-    canonical_root = os.path.normcase(os.path.normpath(str(root_path)))
-    for current, directories, filenames in os.walk(
-        str(root),
-        topdown=True,
-        followlinks=False,
-        onerror=on_walk_error
-    ):
-        current_path = Path(current)
-        on_directory()
-        directories[:] = sorted(
-            name for name in directories
-            if not _is_link_or_junction(current_path / name)
+def _validate_manifest_file_path(file_path: Path, root: Path) -> None:
+    if _is_link_or_junction(file_path):
+        raise PermissionError(
+            'El archivo descubierto fue sustituido por un enlace.'
         )
-        for filename in sorted(filenames):
-            file_path = current_path / filename
-            if _is_link_or_junction(file_path):
-                continue
-            try:
-                resolved_file = file_path.resolve(strict=True)
-                common = os.path.normcase(os.path.commonpath((
-                    canonical_root,
-                    os.path.normpath(str(resolved_file)),
-                )))
-                if common != canonical_root:
-                    on_walk_error(PermissionError(
-                        'Se omitió una ruta que escapa de la carpeta seleccionada.'
-                    ))
-                    continue
-            except (OSError, ValueError) as exc:
-                on_walk_error(exc if isinstance(exc, OSError) else OSError(str(exc)))
-                continue
-            media_type = extension_types.get(file_path.suffix.lower())
-            if media_type:
-                yield file_path, media_type
+
+    root_path = normalize_path(root.resolve(strict=True))
+    parent = file_path.parent
+    while True:
+        if _is_link_or_junction(parent):
+            raise PermissionError(
+                'Una carpeta descubierta fue sustituida por un enlace.'
+            )
+        if normalize_path(parent) == root_path:
+            break
+        next_parent = parent.parent
+        if next_parent == parent:
+            raise PermissionError(
+                'La ruta del manifiesto está fuera de la carpeta seleccionada.'
+            )
+        parent = next_parent
+
+    resolved_file = file_path.resolve(strict=True)
+    try:
+        common_path = normalize_path(Path(os.path.commonpath((
+            root_path,
+            normalize_path(resolved_file),
+        ))))
+    except ValueError as exc:
+        raise PermissionError(
+            'La ruta del manifiesto está fuera de la carpeta seleccionada.'
+        ) from exc
+    if common_path != root_path:
+        raise PermissionError(
+            'La ruta del manifiesto está fuera de la carpeta seleccionada.'
+        )
 
 
 def _job_payload(job: MultimediaIndexJob) -> dict:
     def serialize(value):
         return value.isoformat() if value else None
 
+    worker_alive = is_index_worker_active(job.id)
+    display_status = job.status
+    if job.status == 'running' and not worker_alive:
+        display_status = 'worker_lost'
+    elif (
+        job.status == 'running'
+        and worker_alive
+        and job.checkpoint_at
+        and (datetime.utcnow() - job.checkpoint_at).total_seconds() >= 900
+    ):
+        display_status = 'stalled'
+    elif job.status == 'interrupted':
+        display_status = 'worker_lost'
+    elif job.status == 'failed':
+        display_status = 'error'
+    activity = get_worker_events('inventory', job.id)
     return {
         'id': job.id,
         'root_path': job.root_path,
-        'status': job.status,
+        'status': display_status,
+        'persisted_status': job.status,
         'force_rehash': job.force_rehash,
         'files_found': job.files_found,
         'files_processed': job.files_processed,
@@ -270,6 +521,26 @@ def _job_payload(job: MultimediaIndexJob) -> dict:
         'started_at': serialize(job.started_at),
         'finished_at': serialize(job.finished_at),
         'lease_expires_at': serialize(job.lease_expires_at),
+        'worker_pid': job.worker_pid or next(
+            (
+                event.get('worker_pid')
+                for event in reversed(activity)
+                if event.get('worker_pid') is not None
+            ),
+            None,
+        ),
+        'worker_alive': worker_alive,
+        'no_progress_observed': (
+            worker_alive
+            and job.checkpoint_at is not None
+            and (datetime.utcnow() - job.checkpoint_at).total_seconds() >= 120
+        ),
+        'phase': job.phase,
+        'current_item': job.current_item,
+        'heartbeat_at': serialize(job.heartbeat_at),
+        'checkpoint_at': serialize(job.checkpoint_at),
+        'activity': activity,
+        'resumable': display_status in ('worker_lost', 'error'),
     }
 
 
@@ -282,27 +553,47 @@ def get_index_job(job_id: int) -> Optional[dict]:
 
 
 def recover_expired_index_jobs() -> int:
-    """Release only jobs whose durable worker lease has expired."""
+    """Release jobs whose in-process worker is no longer registered."""
     now = datetime.utcnow()
     query = MultimediaIndexJob.query.filter(
         MultimediaIndexJob.status.in_(('pending', 'running')),
-        MultimediaIndexJob.lease_expires_at.isnot(None),
-        MultimediaIndexJob.lease_expires_at <= now,
     )
     with _worker_registry_lock:
         active_worker_ids = tuple(_active_worker_ids)
-    if active_worker_ids:
-        query = query.filter(~MultimediaIndexJob.id.in_(active_worker_ids))
-    expired_jobs = query.all()
-    for job in expired_jobs:
+    lost_jobs = [
+        job for job in query.all()
+        if job.id not in active_worker_ids
+    ]
+    for job in lost_jobs:
         release_operation_lock(job.scan_token)
-    recovered = query.update({
-        'status': 'interrupted',
-        'active_lock': None,
-        'lease_expires_at': None,
-        'updated_at': now,
-    }, synchronize_session=False)
-    db.session.commit()
+    if lost_jobs:
+        lost_ids = [job.id for job in lost_jobs]
+        recovered = MultimediaIndexJob.query.filter(
+            MultimediaIndexJob.id.in_(lost_ids),
+            MultimediaIndexJob.status.in_(('pending', 'running')),
+        ).update({
+            'status': 'interrupted',
+            'active_lock': None,
+            'lease_expires_at': None,
+            'worker_pid': None,
+            'phase': 'worker_lost',
+            'updated_at': now,
+        }, synchronize_session=False)
+    else:
+        recovered = 0
+    if lost_jobs:
+        db.session.commit()
+    else:
+        db.session.rollback()
+    for job in lost_jobs:
+        record_worker_event(
+            'inventory',
+            job.id,
+            'worker_lost',
+            'worker_lost',
+            message='No se encontró el worker registrado; progreso persistido conservado.',
+            worker_pid=job.worker_pid,
+        )
     return recovered
 
 
@@ -310,7 +601,17 @@ def create_index_job(
     root: Path,
     force_rehash: bool = False,
     operation_root: Optional[Path] = None,
+    *,
+    discovery_root_id: int,
+    discovery_generation: int,
+    discovery_folder_id: int,
 ) -> MultimediaIndexJob:
+    _validate_discovery_manifest(
+        root,
+        discovery_root_id,
+        discovery_generation,
+        discovery_folder_id,
+    )
     recover_expired_index_jobs()
     canonical_root = normalize_path(root)
     now = datetime.utcnow()
@@ -320,6 +621,9 @@ def create_index_job(
         status='pending',
         scan_token=str(uuid.uuid4()),
         force_rehash=force_rehash,
+        discovery_root_id=discovery_root_id,
+        discovery_generation=discovery_generation,
+        discovery_folder_id=discovery_folder_id,
         lease_expires_at=now + timedelta(seconds=LEASE_SECONDS),
     )
     db.session.add(job)
@@ -350,6 +654,14 @@ def resume_index_job(
     if job is None:
         return None
 
+    _validate_discovery_manifest(
+        Path(job.root_path),
+        job.discovery_root_id,
+        job.discovery_generation,
+        job.discovery_folder_id,
+        require_active=False,
+    )
+
     now = datetime.utcnow()
     if job.status in ('pending', 'running') and job.lease_expires_at and job.lease_expires_at > now:
         raise RuntimeError('La indexación sigue activa o está a punto de iniciarse.')
@@ -374,6 +686,10 @@ def resume_index_job(
     job.last_path = None
     job.error_message = None
     job.lease_expires_at = now + timedelta(seconds=LEASE_SECONDS)
+    job.phase = 'waiting_for_worker'
+    job.current_item = None
+    job.worker_pid = None
+    job.heartbeat_at = now
     job.started_at = None
     job.finished_at = None
     job.updated_at = now
@@ -386,6 +702,13 @@ def resume_index_job(
             job.scan_token,
         )
         db.session.commit()
+        record_worker_event(
+            'inventory',
+            job.id,
+            'resumed',
+            'waiting_for_worker',
+            message='Se conserva el último checkpoint confirmado.',
+        )
     except IntegrityError:
         db.session.rollback()
         raise RuntimeError('Ya hay una indexación activa para esta carpeta.')
@@ -402,8 +725,20 @@ def _renew_lease(job_id: int, scan_token: str) -> None:
         raise WorkerLeaseLost('El trabajo fue reclamado por otro proceso.')
     now = datetime.utcnow()
     job.lease_expires_at = now + timedelta(seconds=LEASE_SECONDS)
-    job.updated_at = now
+    job.heartbeat_at = now
     db.session.commit()
+    record_worker_event(
+        'inventory',
+        job_id,
+        'heartbeat',
+        job.phase or 'working',
+        item=job.current_item,
+    )
+
+
+def is_index_worker_active(job_id: int) -> bool:
+    with _worker_registry_lock:
+        return job_id in _active_worker_ids
 
 
 def _file_error_record(
@@ -435,20 +770,32 @@ def _index_file(
     media_type: str,
     scan_token: str,
     heartbeat: Callable[[], None],
-    force_rehash: bool = False
+    force_rehash: bool = False,
+    manifest_record: Optional[MultimediaDiscoveredFile] = None,
 ) -> str:
+    """Hash a manifested file; size and mtime are change indicators, not proof."""
     canonical_path = normalize_path(file_path)
     folder_path = normalize_path(file_path.parent)
     initial_stat = file_path.stat()
     now = datetime.utcnow()
     existing = MultimediaFile.query.filter_by(path=canonical_path).first()
 
+    snapshot_matches = (
+        manifest_record is None
+        or (
+            manifest_record.size_bytes == initial_stat.st_size
+            and manifest_record.mtime_ns == initial_stat.st_mtime_ns
+        )
+    )
     if (
         existing
         and not force_rehash
+        and snapshot_matches
+        and existing.status == 'indexed'
         and existing.size_bytes == initial_stat.st_size
         and existing.mtime_ns == initial_stat.st_mtime_ns
-        and existing.sha256
+        and isinstance(existing.sha256, str)
+        and _SHA256_RE.fullmatch(existing.sha256)
     ):
         existing.folder_path = folder_path
         existing.filename = file_path.name
@@ -504,6 +851,13 @@ def _index_file(
         MultimediaDuplicateReview.query.filter_by(file_id=existing.id).delete(
             synchronize_session=False
         )
+        existing.visual_phash = None
+        existing.visual_dhash = None
+        existing.visual_algorithm_version = None
+        existing.visual_status = None
+        existing.visual_analyzed_at = None
+        existing.visual_signature = None
+        existing.visual_error = None
     existing.size_bytes = final_stat.st_size
     existing.mtime_ns = final_stat.st_mtime_ns
     existing.sha256 = digest
@@ -521,7 +875,46 @@ def _index_file(
     return 'processed'
 
 
-def _mark_missing(root_path: str, scan_token: str) -> None:
+def _mark_missing(
+    root_path: str,
+    scan_token: str,
+    allowed_directories: Optional[Iterable[str]] = None,
+    allowed_extensions: Optional[Iterable[str]] = None,
+) -> None:
+    extension_filter = (
+        tuple(set(allowed_extensions))
+        if allowed_extensions is not None
+        else None
+    )
+    unseen = or_(
+        MultimediaFile.last_seen_token.is_(None),
+        MultimediaFile.last_seen_token != scan_token
+    )
+    if allowed_directories is not None:
+        paths = list(dict.fromkeys(allowed_directories))
+        for offset in range(0, len(paths), 500):
+            scope = MultimediaFile.folder_path.in_(paths[offset:offset + 500])
+            query = MultimediaFile.query.filter(scope, unseen)
+            if extension_filter is not None:
+                query = query.filter(
+                    MultimediaFile.extension.in_(extension_filter)
+                )
+            missing_ids = [
+                record_id
+                for (record_id,) in query.with_entities(MultimediaFile.id).all()
+            ]
+            for id_offset in range(0, len(missing_ids), 500):
+                MultimediaDuplicateReview.query.filter(
+                    MultimediaDuplicateReview.file_id.in_(
+                        missing_ids[id_offset:id_offset + 500]
+                    )
+                ).delete(synchronize_session=False)
+            query.update(
+                {'status': 'missing', 'error_message': None},
+                synchronize_session=False
+            )
+        return
+
     separator = os.sep
     prefix = root_path.rstrip(separator) + separator
     in_root = or_(
@@ -531,21 +924,20 @@ def _mark_missing(root_path: str, scan_token: str) -> None:
             MultimediaFile.folder_path < prefix + '\uffff'
         )
     )
-    unseen = or_(
-        MultimediaFile.last_seen_token.is_(None),
-        MultimediaFile.last_seen_token != scan_token
-    )
-    missing_ids = db.session.query(MultimediaFile.id).filter(
-        in_root,
-        unseen,
-    ).all()
-    if missing_ids:
+    query = MultimediaFile.query.filter(in_root, unseen)
+    if extension_filter is not None:
+        query = query.filter(MultimediaFile.extension.in_(extension_filter))
+    missing_ids = [
+        record_id
+        for (record_id,) in query.with_entities(MultimediaFile.id).all()
+    ]
+    for offset in range(0, len(missing_ids), 500):
         MultimediaDuplicateReview.query.filter(
             MultimediaDuplicateReview.file_id.in_(
-                [record_id for (record_id,) in missing_ids]
+                missing_ids[offset:offset + 500]
             )
         ).delete(synchronize_session=False)
-    MultimediaFile.query.filter(in_root, unseen).update(
+    query.update(
         {'status': 'missing', 'error_message': None},
         synchronize_session=False
     )
@@ -572,7 +964,13 @@ def run_index_job(app, job_id: int) -> None:
         root = Path(job.root_path)
         scan_token = job.scan_token
         force_rehash = job.force_rehash
-        traversal_errors = []
+        job.worker_pid = os.getpid()
+        job.phase = 'preparing'
+        job.current_item = None
+        job.heartbeat_at = now
+        job.checkpoint_at = now
+        db.session.commit()
+        record_worker_event('inventory', job_id, 'started', 'preparing')
         last_heartbeat = time.monotonic()
 
         def require_lease() -> MultimediaIndexJob:
@@ -591,73 +989,190 @@ def run_index_job(app, job_id: int) -> None:
                 _renew_lease(job_id, scan_token)
                 last_heartbeat = time.monotonic()
 
-        def on_walk_error(error: OSError) -> None:
-            current_job = require_lease()
-            traversal_errors.append(error)
-            app.logger.warning(
-                'Error recorriendo un directorio de %s: %s',
-                root,
-                error
-            )
-            current_job.directories_with_errors += 1
-            current_job.error_message = str(error)[:4000]
-            current_job.updated_at = datetime.utcnow()
-            current_job.lease_expires_at = (
-                current_job.updated_at + timedelta(seconds=LEASE_SECONDS)
-            )
-            db.session.commit()
-
         try:
-            require_lease()
+            current_job = require_lease()
+            manifest = _validate_discovery_manifest(
+                root,
+                current_job.discovery_root_id,
+                current_job.discovery_generation,
+                current_job.discovery_folder_id,
+                require_active=False,
+            )
             _validate_root(root)
-            extension_types = _media_extensions()
+            source = manifest['source']
+            extension_types = manifest['extension_types']
+            media_extensions = tuple(
+                extension for extension, media_type in extension_types.items()
+                if media_type
+            )
+            current_job.files_found = manifest['files_found']
+            current_job.files_processed = 0
+            current_job.files_skipped = 0
+            current_job.files_with_errors = 0
+            current_job.directories_scanned = len(source['folders'])
+            current_job.directories_with_errors = 0
+            current_job.last_path = None
+            current_job.phase = 'reading_manifest'
+            current_job.heartbeat_at = datetime.utcnow()
+            current_job.checkpoint_at = current_job.heartbeat_at
+            db.session.commit()
+            record_worker_event(
+                'inventory',
+                job_id,
+                'phase',
+                'reading_manifest',
+                message='Procesando el manifiesto del descubrimiento.',
+            )
 
-            def on_directory() -> None:
-                current_job = require_lease()
-                current_job.directories_scanned += 1
-                renew_if_needed()
-
-            for file_path, media_type in _iter_files(
-                root, extension_types, on_walk_error, on_directory
+            for discovered_file in _iter_discovered_files(
+                current_job.discovery_root_id,
+                current_job.discovery_generation,
+                manifest['folder_ids'],
+                extensions=media_extensions,
             ):
                 current_job = require_lease()
-                current_job.files_found += 1
-                current_job.last_path = normalize_path(file_path)
+                file_path = Path(discovered_file.path)
+                media_type = extension_types.get(
+                    discovered_file.extension.lower()
+                )
+                if not media_type:
+                    continue
+                current_job.current_item = normalize_path(file_path)
+                current_job.phase = 'indexing_file'
+                current_job.heartbeat_at = datetime.utcnow()
+                db.session.commit()
+                if current_job.files_found == 1 or current_job.files_found % 25 == 0:
+                    record_worker_event(
+                        'inventory',
+                        job_id,
+                        'item_started',
+                        'indexing_file',
+                        item=current_job.current_item,
+                    )
                 try:
+                    _validate_manifest_file_path(file_path, root)
                     result = _index_file(
                         file_path,
                         media_type,
                         scan_token,
                         lambda: renew_if_needed(force=True),
                         force_rehash=force_rehash,
+                        manifest_record=discovered_file,
                     )
                     if result == 'skipped':
                         current_job.files_skipped += 1
                     else:
                         current_job.files_processed += 1
+                except FileNotFoundError as exc:
+                    require_lease()
+                    _file_error_record(file_path, media_type, scan_token, exc)
+                    current_job.files_with_errors += 1
+                    current_job.error_message = (
+                        'No se pudo acceder a un archivo del manifiesto: '
+                        + str(exc)
+                    )[:4000]
+                    app.logger.warning(
+                        'No se pudo acceder a un archivo del manifiesto %s: %s',
+                        file_path,
+                        exc,
+                    )
+                    record_worker_event(
+                        'inventory',
+                        job_id,
+                        'item_error',
+                        'indexing_file',
+                        item=normalize_path(file_path),
+                        message='Archivo no disponible: {}'.format(str(exc)[:900]),
+                    )
+                except PermissionError as exc:
+                    require_lease()
+                    _file_error_record(file_path, media_type, scan_token, exc)
+                    current_job.files_with_errors += 1
+                    current_job.error_message = (
+                        'No hay permisos para leer un archivo del manifiesto: '
+                        + str(exc)
+                    )[:4000]
+                    app.logger.warning(
+                        'No se pudo acceder al archivo %s: %s',
+                        file_path,
+                        exc,
+                    )
+                    record_worker_event(
+                        'inventory',
+                        job_id,
+                        'item_error',
+                        'indexing_file',
+                        item=normalize_path(file_path),
+                        message='Error de acceso: {}'.format(str(exc)[:900]),
+                    )
                 except OSError as exc:
                     require_lease()
                     _file_error_record(file_path, media_type, scan_token, exc)
                     current_job.files_with_errors += 1
-                    current_job.error_message = str(exc)[:4000]
-                    app.logger.warning('No se pudo indexar %s: %s', file_path, exc)
+                    current_job.error_message = (
+                        'No se pudo leer un archivo del manifiesto: ' + str(exc)
+                    )[:4000]
+                    app.logger.warning(
+                        'No se pudo leer el archivo %s: %s',
+                        file_path,
+                        exc,
+                    )
+                    record_worker_event(
+                        'inventory',
+                        job_id,
+                        'item_error',
+                        'indexing_file',
+                        item=normalize_path(file_path),
+                        message='Error de lectura o conectividad: {}'.format(
+                            str(exc)[:850]
+                        ),
+                    )
 
                 current_job = require_lease()
+                current_job.last_path = normalize_path(file_path)
+                current_job.current_item = None
+                current_job.phase = 'checkpoint'
                 current_job.updated_at = datetime.utcnow()
+                current_job.heartbeat_at = current_job.updated_at
+                current_job.checkpoint_at = current_job.updated_at
                 current_job.lease_expires_at = (
                     current_job.updated_at + timedelta(seconds=LEASE_SECONDS)
                 )
                 db.session.commit()
+                if current_job.files_found == 1 or current_job.files_found % 25 == 0:
+                    record_worker_event(
+                        'inventory',
+                        job_id,
+                        'checkpoint',
+                        'checkpoint',
+                        item=current_job.last_path,
+                        message='{} elementos revisados'.format(
+                            current_job.files_processed + current_job.files_skipped
+                        ),
+                    )
                 last_heartbeat = time.monotonic()
 
             current_job = require_lease()
-            if not traversal_errors:
-                _mark_missing(current_job.root_path, scan_token)
+            current_job.phase = 'finalizing'
+            current_job.current_item = None
+            current_job.heartbeat_at = datetime.utcnow()
+            db.session.commit()
+            record_worker_event('inventory', job_id, 'phase', 'finalizing')
+            if (
+                current_job.files_with_errors == 0
+                and current_job.files_processed + current_job.files_skipped
+                == current_job.files_found
+            ):
+                _mark_missing(
+                    current_job.root_path,
+                    scan_token,
+                    allowed_directories=source['paths'],
+                    allowed_extensions=media_extensions,
+                )
 
             current_job = require_lease()
             has_errors = bool(
-                traversal_errors
-                or current_job.files_with_errors
+                current_job.files_with_errors
                 or current_job.directories_with_errors
             )
             current_job.status = 'completed_with_errors' if has_errors else 'completed'
@@ -665,8 +1180,14 @@ def run_index_job(app, job_id: int) -> None:
             current_job.lease_expires_at = None
             current_job.finished_at = datetime.utcnow()
             current_job.updated_at = current_job.finished_at
+            current_job.phase = 'completed'
+            current_job.current_item = None
+            current_job.checkpoint_at = current_job.finished_at
+            current_job.heartbeat_at = current_job.finished_at
+            current_job.worker_pid = None
             release_operation_lock(scan_token)
             db.session.commit()
+            record_worker_event('inventory', job_id, 'completed', 'completed')
         except WorkerLeaseLost as exc:
             db.session.rollback()
             app.logger.info(
@@ -675,6 +1196,13 @@ def run_index_job(app, job_id: int) -> None:
                 exc
             )
         except Exception as exc:
+            record_worker_event(
+                'inventory',
+                job_id,
+                'error',
+                'worker_exception',
+                message=traceback.format_exc()[-12000:],
+            )
             db.session.rollback()
             app.logger.exception('Error ejecutando el trabajo de inventario %s', job_id)
             failed_job = MultimediaIndexJob.query.get(job_id)
@@ -688,15 +1216,27 @@ def run_index_job(app, job_id: int) -> None:
                 failed_job.lease_expires_at = None
                 failed_job.finished_at = datetime.utcnow()
                 failed_job.updated_at = failed_job.finished_at
+                failed_job.phase = 'failed'
+                failed_job.heartbeat_at = failed_job.finished_at
+                failed_job.worker_pid = None
                 failed_job.error_message = str(exc)[:4000]
                 release_operation_lock(scan_token)
                 db.session.commit()
+                record_worker_event(
+                    'inventory',
+                    job_id,
+                    'error',
+                    failed_job.phase,
+                    item=failed_job.current_item,
+                    message=failed_job.error_message,
+                )
 
 
 def get_duplicate_groups(
     limit: int = 100,
     root_path: Optional[str] = None,
     include_paths: bool = True,
+    allowed_directories: Optional[Iterable[str]] = None,
 ) -> list:
     """Return exact duplicate groups identified by equal SHA-256 digests."""
     query = db.session.query(
@@ -706,7 +1246,12 @@ def get_duplicate_groups(
         MultimediaFile.status == 'indexed',
         valid_sha256_condition(),
     )
-    if root_path is not None:
+    if allowed_directories is not None:
+        folder_scope = MultimediaFile.folder_path.in_(
+            list(allowed_directories)
+        )
+        query = query.filter(folder_scope)
+    elif root_path is not None:
         prefix = root_path.rstrip(os.sep) + os.sep
         query = query.filter(or_(
             MultimediaFile.folder_path == root_path,
@@ -729,7 +1274,11 @@ def get_duplicate_groups(
             sha256=digest,
             status='indexed'
         )
-        if root_path is not None:
+        if allowed_directories is not None:
+            files_query = files_query.filter(
+                MultimediaFile.folder_path.in_(list(allowed_directories))
+            )
+        elif root_path is not None:
             files_query = files_query.filter(or_(
                 MultimediaFile.folder_path == root_path,
                 and_(

@@ -3,9 +3,9 @@ document.addEventListener('DOMContentLoaded', function () {
     if (!dashboard) return;
 
     const url = {
-        roots: dashboard.dataset.rootsUrl,
-        folder: dashboard.dataset.folderUrl,
+        sources: dashboard.dataset.sourcesUrl,
         jobs: dashboard.dataset.jobsUrl,
+        activity: dashboard.dataset.activityUrl,
         overview: dashboard.dataset.overviewUrl,
         files: dashboard.dataset.filesUrl,
         duplicates: dashboard.dataset.duplicatesUrl,
@@ -15,16 +15,19 @@ document.addEventListener('DOMContentLoaded', function () {
         visualStart: dashboard.dataset.visualStartUrl
     };
     const visualEnabled = dashboard.dataset.visualEnabled === 'true';
-    const rootSelect = document.getElementById('allowedRoot');
     const relativePathInput = document.getElementById('relativePath');
-    const selectedFolder = document.getElementById('selectedFolder');
+    const sourceSelector = document.getElementById('analysisSourceSelector');
+    const sourceDetails = document.getElementById('analysisSourceDetails');
+    const sourceEmpty = document.getElementById('analysisSourceEmpty');
     const errorBox = document.getElementById('dashboardError');
-    const folderModal = new bootstrap.Modal(document.getElementById('inventoryFolderModal'));
     let activeRoot = null;
-    let browsePath = '';
+    let activeSource = null;
+    let analysisSources = [];
     let page = 1;
     let pollTimer = null;
     let polling = false;
+    let pollInFlight = false;
+    let lastValidPollAt = null;
     let visualJobRunning = false;
 
     function queryUrl(base, includePage) {
@@ -37,9 +40,36 @@ document.addEventListener('DOMContentLoaded', function () {
     }
 
     async function requestJson(target, options) {
-        const response = await fetch(target, options || {});
-        const body = await response.json();
-        if (!response.ok) throw new Error(body.error || 'La solicitud no se pudo completar.');
+        let response;
+        const controller = new AbortController();
+        const requestOptions = Object.assign({}, options || {}, {
+            signal: controller.signal
+        });
+        const timeout = window.setTimeout(function () {
+            controller.abort();
+        }, 12000);
+        try {
+            response = await fetch(target, requestOptions);
+        } catch (error) {
+            error.connectionLost = true;
+            throw error;
+        } finally {
+            window.clearTimeout(timeout);
+        }
+        let body;
+        try {
+            body = await response.json();
+        } catch (error) {
+            error.responseReceived = true;
+            throw error;
+        }
+        if (!response.ok) {
+            const error = new Error(
+                body.error || 'Flask respondió con HTTP ' + response.status + '.'
+            );
+            error.responseReceived = true;
+            throw error;
+        }
         return body;
     }
 
@@ -51,6 +81,86 @@ document.addEventListener('DOMContentLoaded', function () {
     function clearError() {
         errorBox.textContent = '';
         errorBox.classList.add('d-none');
+    }
+
+    function showConnectionLost(error) {
+        const alert = document.getElementById('workerConnectionAlert');
+        const lastResponse = lastValidPollAt
+            ? lastValidPollAt.toLocaleString()
+            : 'ninguna respuesta válida todavía';
+        const category = error && error.connectionLost
+            ? 'CONNECTION LOST: no hay respuesta de Flask'
+            : 'Flask respondió, pero falló la consulta de estado';
+        alert.textContent = category + ' (' +
+            (error && error.message ? error.message : 'error de red') +
+            '). El estado real del worker es desconocido; se conserva el último ' +
+            'progreso mostrado y se reintentará. ' +
+            'Última respuesta válida: ' + lastResponse + '.';
+        alert.classList.remove('d-none');
+        document.getElementById('pollingStatus').textContent =
+            'Conexión perdida · reintentando automáticamente';
+        refreshIndependentActivity().catch(function (activityError) {
+            alert.textContent += ' El registro independiente tampoco respondió: ' +
+                activityError.message + '.';
+        });
+    }
+
+    async function refreshIndependentActivity() {
+        const wrappers = document.querySelectorAll(
+            '[data-worker-type][data-worker-id]'
+        );
+        for (const wrapper of wrappers) {
+            const type = wrapper.dataset.workerType;
+            const id = wrapper.dataset.workerId;
+            const target = url.activity.replace(
+                '/inventory/0',
+                '/' + type + '/' + id
+            );
+            const result = await requestJson(target);
+            let list = wrapper.querySelector('[data-worker-activity]');
+            if (!list) {
+                list = document.createElement('ul');
+                list.className = 'small text-muted mt-1 mb-0';
+                list.dataset.workerActivity = 'true';
+                wrapper.appendChild(list);
+            }
+            list.replaceChildren();
+            result.events.slice(-5).forEach(function (event) {
+                const item = document.createElement('li');
+                item.textContent = new Date(event.timestamp).toLocaleString() +
+                    ' · ' + event.event + ' · ' + event.phase +
+                    (event.item ? ' · ' + event.item : '') +
+                    (event.message ? ' · ' + event.message : '');
+                list.appendChild(item);
+            });
+        }
+    }
+
+    function showConnectionRestored() {
+        const alert = document.getElementById('workerConnectionAlert');
+        alert.classList.add('d-none');
+        alert.textContent = '';
+        lastValidPollAt = new Date();
+        document.getElementById('pollingStatus').textContent = polling
+            ? 'Conectado · respuesta ' + lastValidPollAt.toLocaleTimeString()
+            : 'Actualización detenida';
+    }
+
+    function displayStatus(status) {
+        const labels = {
+            pending: 'Pendiente',
+            running: 'En ejecución',
+            stopping: 'Parada solicitada',
+            stopped: 'Detenido',
+            completed: 'Completado',
+            completed_with_errors: 'Completado con errores',
+            failed: 'Error',
+            error: 'Error',
+            interrupted: 'Interrumpido',
+            worker_lost: 'WORKER LOST',
+            stalled: 'STALLED'
+        };
+        return labels[status] || status;
     }
 
     function addCell(row, value, className) {
@@ -73,71 +183,84 @@ document.addEventListener('DOMContentLoaded', function () {
         return size.toFixed(index ? 1 : 0) + ' ' + units[index];
     }
 
-    function selectedFolderLabel() {
-        const suffix = relativePathInput.value ? ' / ' + relativePathInput.value : '';
-        selectedFolder.value = activeRoot ? activeRoot.name + suffix : 'Selecciona una raíz';
+    function setAnalysisSource(source) {
+        activeSource = source || null;
+        activeRoot = source ? {
+            id: source.root_id,
+            name: source.label
+        } : null;
+        relativePathInput.value = source ? source.relative_path : '';
+        page = 1;
+        document.getElementById('startInventoryBtn').disabled = !source;
+        document.getElementById('refreshResultsBtn').disabled = !source;
+        const visualButton = document.getElementById('startVisualBtn');
+        if (visualButton) visualButton.disabled = !source || !visualEnabled;
+        if (source) {
+            sourceDetails.textContent = 'Carpeta activa: ' + source.label +
+                ' · Ruta: ' + source.path + ' · Descubrimiento ' +
+                source.status + ' · ' + source.files_found + ' archivos · ' +
+                source.folders_processed + ' carpetas procesadas';
+            document.getElementById('startInventoryBtn').textContent =
+                'Iniciar inventario SHA-256 de ' + source.label;
+            if (visualButton) {
+                visualButton.textContent =
+                    'Iniciar análisis visual de ' + source.label;
+            }
+            refreshDashboard();
+        } else {
+            sourceDetails.textContent =
+                'Selecciona una carpeta cuyo descubrimiento haya finalizado correctamente.';
+            document.getElementById('startInventoryBtn').textContent =
+                'Iniciar inventario SHA-256';
+            if (visualButton) {
+                visualButton.textContent = 'Iniciar análisis visual';
+            }
+            const body = document.getElementById('jobHistory');
+            body.replaceChildren();
+            const row = body.insertRow();
+            addCell(row, 'Selecciona una carpeta descubierta para consultar sus trabajos.', null).colSpan = 6;
+            document.getElementById('activeJobProgress').replaceChildren();
+            if (pollTimer) window.clearInterval(pollTimer);
+            pollTimer = null;
+            polling = false;
+        }
     }
 
-    async function loadRoots() {
-        const result = await requestJson(url.roots);
-        rootSelect.replaceChildren();
-        const available = result.roots.filter(function (root) { return root.available; });
-        result.roots.forEach(function (root) {
+    async function loadSources(preserveSelection) {
+        const previousFolderId = preserveSelection && activeSource
+            ? activeSource.folder_id
+            : null;
+        const result = await requestJson(url.sources);
+        analysisSources = result.sources;
+        sourceSelector.replaceChildren();
+        const placeholder = document.createElement('option');
+        placeholder.value = '';
+        placeholder.textContent = analysisSources.length
+            ? 'Selecciona una carpeta descubierta'
+            : result.message;
+        sourceSelector.appendChild(placeholder);
+        analysisSources.forEach(function (source) {
             const option = document.createElement('option');
-            option.value = String(root.id);
-            option.textContent = root.name + (root.available ? '' : ' (no disponible)');
-            option.disabled = !root.available;
-            rootSelect.appendChild(option);
+            option.value = String(source.folder_id);
+            option.textContent = source.label + ' — ' + source.path +
+                ' · ' + source.status + ' · ' + source.files_found +
+                ' archivos · ' + source.folders_processed + ' carpetas';
+            sourceSelector.appendChild(option);
         });
-        if (!available.length) {
-            rootSelect.disabled = true;
-            document.getElementById('browseFoldersBtn').disabled = true;
-            showError('No hay raíces disponibles. Configura MULTIMEDIA_ALLOWED_ROOTS con carpetas accesibles desde el servidor.');
-            return;
-        }
-        activeRoot = available[0];
-        rootSelect.value = String(activeRoot.id);
-        selectedFolderLabel();
-        document.getElementById('browseFoldersBtn').disabled = false;
-        document.getElementById('startInventoryBtn').disabled = false;
-        document.getElementById('refreshResultsBtn').disabled = false;
-        await refreshDashboard();
-    }
-
-    async function browseDirectories(path) {
-        browsePath = path || '';
-        const folderBase = url.folder.replace(/\/0$/, '/' + activeRoot.id);
-        const params = new URLSearchParams();
-        if (browsePath) params.set('path', browsePath);
-        const result = await requestJson(folderBase + (params.toString() ? '?' + params : ''));
-        document.getElementById('folderCurrentPath').textContent =
-            activeRoot.name + (browsePath ? ' / ' + browsePath : ' /');
-        document.getElementById('folderParentBtn').disabled = !browsePath;
-        const list = document.getElementById('folderDirectoryList');
-        list.replaceChildren();
-        if (!result.directories.length) {
-            const empty = document.createElement('p');
-            empty.className = 'text-muted mb-0';
-            empty.textContent = 'No hay subcarpetas disponibles.';
-            list.appendChild(empty);
-        }
-        result.directories.forEach(function (directory) {
-            const button = document.createElement('button');
-            button.type = 'button';
-            button.className = 'list-group-item list-group-item-action';
-            button.textContent = '📁 ' + directory.name;
-            button.addEventListener('click', function () {
-                browseDirectories(directory.relative_path).catch(function (error) {
-                    showError(error.message);
-                });
-            });
-            list.appendChild(button);
-        });
-        folderModal.show();
+        sourceSelector.disabled = !analysisSources.length;
+        sourceEmpty.classList.toggle('d-none', analysisSources.length > 0);
+        const selectedSource = analysisSources.find(function (source) {
+            return source.folder_id === previousFolderId;
+        }) || null;
+        sourceSelector.value = selectedSource
+            ? String(selectedSource.folder_id)
+            : '';
+        setAnalysisSource(selectedSource);
     }
 
     async function loadJobs() {
         const result = await requestJson(queryUrl(url.jobs));
+        showConnectionRestored();
         const body = document.getElementById('jobHistory');
         const progress = document.getElementById('activeJobProgress');
         body.replaceChildren();
@@ -152,7 +275,7 @@ document.addEventListener('DOMContentLoaded', function () {
         result.jobs.forEach(function (job) {
             const row = body.insertRow();
             addCell(row, job.type === 'visual' ? 'Análisis visual' : 'Inventario');
-            addCell(row, job.status);
+            addCell(row, displayStatus(job.status));
             addCell(row, job.percent + '% (' + job.files_processed + '/' + job.files_found + ')');
             addCell(row, job.elapsed_seconds + ' s');
             addCell(row, job.error_message || '');
@@ -170,13 +293,23 @@ document.addEventListener('DOMContentLoaded', function () {
             if (job.status === 'pending' || job.status === 'running') {
                 hasActiveJob = true;
                 if (job.type === 'visual') visualJobRunning = true;
+            }
+            if ([
+                'pending',
+                'running',
+                'worker_lost',
+                'stalled',
+                'error'
+            ].includes(job.status)) {
                 const wrapper = document.createElement('div');
                 wrapper.className = 'mb-3';
+                wrapper.dataset.workerType = job.type;
+                wrapper.dataset.workerId = String(job.id);
                 const label = document.createElement('div');
                 label.className = 'd-flex justify-content-between small mb-1';
                 const title = document.createElement('span');
                 title.textContent = (job.type === 'visual' ? 'Análisis visual' : 'Inventario') +
-                    ' · ' + job.status + (job.last_filename ? ' · ' + job.last_filename : '');
+                    ' · ' + displayStatus(job.status);
                 const percent = document.createElement('span');
                 percent.textContent = job.percent + '%';
                 label.append(title, percent);
@@ -192,22 +325,73 @@ document.addEventListener('DOMContentLoaded', function () {
                 bar.appendChild(fill);
                 const detail = document.createElement('div');
                 detail.className = 'small text-muted mt-1';
-                detail.textContent = 'Encontrados/seleccionados: ' + job.files_found +
+                detail.textContent = 'Fase: ' + (job.phase || 'No disponible') +
+                    ' · Encontrados/seleccionados: ' + job.files_found +
                     ' · procesados: ' + job.files_processed +
                     ' · omitidos: ' + job.files_skipped +
                     ' · pendientes: ' + job.files_pending +
                     ' · errores: ' + job.files_with_errors;
-                wrapper.append(label, bar, detail);
+                const metadata = document.createElement('div');
+                metadata.className = 'small text-muted';
+                metadata.textContent =
+                    (job.current_item ? 'Procesando: ' + job.current_item + ' · ' : '') +
+                    (job.last_completed_item
+                        ? 'Último completado: ' + job.last_completed_item + ' · '
+                        : '') +
+                    'Worker vivo: ' + (job.worker_alive ? 'Sí' : 'No') +
+                    (job.worker_pid ? ' · PID: ' + job.worker_pid : '') +
+                    (job.last_activity_at
+                        ? ' · Heartbeat: ' + new Date(job.last_activity_at).toLocaleString()
+                        : '') +
+                    (job.last_checkpoint_at
+                        ? ' · Checkpoint: ' + new Date(job.last_checkpoint_at).toLocaleString()
+                        : '');
+                wrapper.append(label, bar, detail, metadata);
+                if (job.no_progress_observed) {
+                    const warning = document.createElement('div');
+                    warning.className = 'small text-warning';
+                    warning.textContent = 'El worker sigue vivo, pero no se observa un checkpoint reciente.';
+                    wrapper.appendChild(warning);
+                }
+                if (job.activity && job.activity.length) {
+                    const events = document.createElement('ul');
+                    events.className = 'small text-muted mt-1 mb-0';
+                    events.dataset.workerActivity = 'true';
+                    job.activity.slice(-5).forEach(function (event) {
+                        const item = document.createElement('li');
+                        item.textContent = new Date(event.timestamp).toLocaleString() +
+                            ' · ' + event.event + ' · ' + event.phase +
+                            (event.item ? ' · ' + event.item : '') +
+                            (event.message ? ' · ' + event.message : '');
+                        events.appendChild(item);
+                    });
+                    wrapper.appendChild(events);
+                }
+                if (job.status === 'worker_lost' || job.status === 'stalled') {
+                    const warning = document.createElement('div');
+                    warning.className = 'small text-danger';
+                    warning.textContent = job.status === 'worker_lost'
+                        ? 'No se encuentra el worker; el progreso confirmado se conserva.'
+                        : 'STALLED: el worker está vivo, pero el checkpoint no avanza.';
+                    wrapper.appendChild(warning);
+                }
                 progress.appendChild(wrapper);
             }
         });
 
-        document.getElementById('startInventoryBtn').disabled = hasActiveJob;
+        document.getElementById('startInventoryBtn').disabled =
+            !activeSource || hasActiveJob;
         const visualButton = document.getElementById('startVisualBtn');
-        if (visualButton) visualButton.disabled = hasActiveJob || !visualEnabled;
+        if (visualButton) {
+            visualButton.disabled = !activeSource || hasActiveJob || !visualEnabled;
+        }
         if (hasActiveJob && !pollTimer) startPolling();
         document.getElementById('pollingStatus').textContent = polling
-            ? 'Actualizando cada 3 segundos'
+            ? 'Conectado · respuesta ' + (
+                lastValidPollAt
+                    ? lastValidPollAt.toLocaleTimeString()
+                    : 'recibida'
+            )
             : 'Actualización detenida';
         if (!hasActiveJob && pollTimer) {
             window.clearInterval(pollTimer);
@@ -364,7 +548,7 @@ document.addEventListener('DOMContentLoaded', function () {
     }
 
     async function startJob(type) {
-        if (!activeRoot) return;
+        if (!activeRoot || !activeSource) return;
         clearError();
         const isVisual = type === 'visual';
         const payload = {
@@ -390,6 +574,8 @@ document.addEventListener('DOMContentLoaded', function () {
         if (pollTimer) window.clearInterval(pollTimer);
         polling = true;
         pollTimer = window.setInterval(async function () {
+            if (pollInFlight) return;
+            pollInFlight = true;
             try {
                 const active = await loadJobs();
                 if (active) {
@@ -397,38 +583,59 @@ document.addEventListener('DOMContentLoaded', function () {
                     if (visualJobRunning) await refreshVisualGroups();
                 }
             } catch (error) {
-                showError(error.message);
+                showConnectionLost(error);
+            } finally {
+                pollInFlight = false;
             }
         }, 3000);
     }
 
-    rootSelect.addEventListener('change', function () {
-        activeRoot = {
-            id: Number(rootSelect.value),
-            name: rootSelect.options[rootSelect.selectedIndex].textContent.replace(' (no disponible)', '')
-        };
-        relativePathInput.value = '';
-        page = 1;
-        selectedFolderLabel();
-        refreshDashboard();
+    sourceSelector.addEventListener('change', function () {
+        const source = analysisSources.find(function (item) {
+            return String(item.folder_id) === sourceSelector.value;
+        });
+        setAnalysisSource(source || null);
+    });
+    window.addEventListener('multimedia-discovery-sources-changed', function () {
+        loadSources(true).catch(function (error) { showError(error.message); });
+    });
+    window.addEventListener('multimedia-analysis-source-select', function (event) {
+        const detail = event.detail || {};
+        if (detail.folder_id == null) {
+            sourceSelector.value = '';
+            setAnalysisSource(null);
+            showError(detail.message || 'El descubrimiento no es válido para análisis.');
+            return;
+        }
+        const source = analysisSources.find(function (item) {
+            return item.folder_id === detail.folder_id;
+        });
+        if (!source) {
+            loadSources(false).then(function () {
+                selectAnalysisSource(detail.folder_id);
+            }).catch(function (error) {
+                showError(error.message);
+            });
+            return;
+        }
+        selectAnalysisSource(detail.folder_id);
     });
 
-    document.getElementById('browseFoldersBtn').addEventListener('click', function () {
-        if (!activeRoot) return;
-        browseDirectories(relativePathInput.value).catch(function (error) { showError(error.message); });
-    });
-    document.getElementById('folderParentBtn').addEventListener('click', function () {
-        const parts = browsePath.split(/[\\/]/).filter(Boolean);
-        parts.pop();
-        browseDirectories(parts.join('/')).catch(function (error) { showError(error.message); });
-    });
-    document.getElementById('selectCurrentFolderBtn').addEventListener('click', function () {
-        relativePathInput.value = browsePath;
-        selectedFolderLabel();
-        page = 1;
-        folderModal.hide();
-        refreshDashboard();
-    });
+    function selectAnalysisSource(folderId) {
+        const source = analysisSources.find(function (item) {
+            return item.folder_id === folderId;
+        });
+        if (!source) {
+            sourceSelector.value = '';
+            setAnalysisSource(null);
+            showError('La carpeta no forma parte de un descubrimiento completado y válido.');
+            return;
+        }
+        sourceSelector.value = String(source.folder_id);
+        clearError();
+        setAnalysisSource(source);
+    }
+
     document.getElementById('startInventoryBtn').addEventListener('click', function () {
         startJob('inventory');
     });
@@ -449,5 +656,10 @@ document.addEventListener('DOMContentLoaded', function () {
         refreshFiles().catch(function (error) { showError(error.message); });
     });
 
-    loadRoots().catch(function (error) { showError(error.message); });
+    loadSources().catch(function (error) {
+        sourceSelector.disabled = true;
+        sourceEmpty.classList.remove('d-none');
+        sourceEmpty.textContent = error.message;
+        showError(error.message);
+    });
 });

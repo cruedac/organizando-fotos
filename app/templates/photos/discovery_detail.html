@@ -1,0 +1,143 @@
+{% extends "base.html" %}
+
+{% block title %}Descubrimiento #{{ job.id }}{% endblock %}
+
+{% block content %}
+<div class="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-3">
+    <div>
+        <h1 class="h3 mb-1">Detalle del descubrimiento #{{ job.id }}</h1>
+        <div class="text-muted">{{ job.root_label or 'Carpeta' }}</div>
+    </div>
+    <a class="btn btn-outline-secondary" href="{{ url_for('photos.inventory_dashboard') }}">
+        Volver al inventario
+    </a>
+</div>
+
+<section class="card mb-4" aria-labelledby="discoveryGeneralHeading">
+    <div class="card-header">
+        <h2 class="h5 mb-0" id="discoveryGeneralHeading">Datos generales</h2>
+    </div>
+    <div class="card-body">
+        <dl class="row mb-0">
+            <dt class="col-sm-3">Identificador del trabajo</dt>
+            <dd class="col-sm-9">#{{ job.id }}</dd>
+            <dt class="col-sm-3">Etiqueta</dt>
+            <dd class="col-sm-9">{{ job.root_label or 'No disponible' }}</dd>
+            <dt class="col-sm-3">Ruta completa</dt>
+            <dd class="col-sm-9 text-break"><code>{{ job.root_path or 'No disponible' }}</code></dd>
+            <dt class="col-sm-3">Estado</dt>
+            <dd class="col-sm-9"><span class="badge bg-secondary">{{ status_label }}</span></dd>
+            <dt class="col-sm-3">Creado</dt>
+            <dd class="col-sm-9">{{ job.created_at or 'No disponible' }}</dd>
+            <dt class="col-sm-3">Inicio</dt>
+            <dd class="col-sm-9">{{ job.started_at or 'No disponible' }}</dd>
+            <dt class="col-sm-3">Finalización</dt>
+            <dd class="col-sm-9">{{ job.finished_at or 'Aún no finalizado' }}</dd>
+            <dt class="col-sm-3">Última actualización</dt>
+            <dd class="col-sm-9">{{ job.updated_at or 'No disponible' }}</dd>
+            <dt class="col-sm-3">Fase</dt>
+            <dd class="col-sm-9">{{ job.phase or 'No disponible' }}</dd>
+            <dt class="col-sm-3">Elemento actual</dt>
+            <dd class="col-sm-9 text-break">{{ job.current_item or 'No disponible' }}</dd>
+            <dt class="col-sm-3">Último checkpoint</dt>
+            <dd class="col-sm-9">{{ job.checkpoint_at or 'No disponible' }}</dd>
+            <dt class="col-sm-3">PID del worker</dt>
+            <dd class="col-sm-9">{{ job.worker_pid or 'No disponible' }}</dd>
+        </dl>
+    </div>
+</section>
+
+{% if job.activity %}
+<section class="card mb-4" aria-labelledby="discoveryActivityHeading">
+    <div class="card-header">
+        <h2 class="h5 mb-0" id="discoveryActivityHeading">Actividad reciente</h2>
+    </div>
+    <div class="card-body">
+        <ul class="mb-0">
+            {% for event in job.activity %}
+            <li>
+                {{ event.timestamp }} · {{ event.event }} · {{ event.phase }}
+                {% if event.item %} · <span class="text-break">{{ event.item }}</span>{% endif %}
+                {% if event.message %} · {{ event.message }}{% endif %}
+            </li>
+            {% endfor %}
+        </ul>
+    </div>
+</section>
+{% endif %}
+
+<section class="card mb-4" aria-labelledby="discoveryConfigHeading">
+    <div class="card-header">
+        <h2 class="h5 mb-0" id="discoveryConfigHeading">Configuración</h2>
+    </div>
+    <div class="card-body">
+        <dl class="row mb-0">
+            <dt class="col-sm-3">Incluir subcarpetas</dt>
+            <dd class="col-sm-9">{{ 'Sí' if job.include_subfolders else 'No' }}</dd>
+            <dt class="col-sm-3">Generación</dt>
+            <dd class="col-sm-9">{{ job.generation if job.generation is not none else 'No disponible' }}</dd>
+            <dt class="col-sm-3">Reanudaciones</dt>
+            <dd class="col-sm-9">No se almacena un contador de reanudaciones.</dd>
+        </dl>
+    </div>
+</section>
+
+<section class="card mb-4" aria-labelledby="discoveryResultsHeading">
+    <div class="card-header">
+        <h2 class="h5 mb-0" id="discoveryResultsHeading">Resultados</h2>
+    </div>
+    <div class="card-body">
+        <div class="d-flex justify-content-between small mb-1">
+            <span>Progreso</span>
+            <span>{{ job.percent }}%</span>
+        </div>
+        <div class="progress mb-3" role="progressbar"
+             aria-valuenow="{{ job.percent }}" aria-valuemin="0" aria-valuemax="100">
+            <div class="progress-bar" style="width: {{ job.percent }}%"></div>
+        </div>
+        <dl class="row mb-0">
+            <dt class="col-sm-3">Carpetas totales</dt>
+            <dd class="col-sm-9">{{ job.folders_total }}</dd>
+            <dt class="col-sm-3">Carpetas procesadas</dt>
+            <dd class="col-sm-9">{{ job.folders_processed }}</dd>
+            <dt class="col-sm-3">Archivos encontrados</dt>
+            <dd class="col-sm-9">{{ job.files_found }}</dd>
+            <dt class="col-sm-3">Carpetas con errores</dt>
+            <dd class="col-sm-9">{{ job.folders_with_errors }}</dd>
+            <dt class="col-sm-3">Última carpeta procesada</dt>
+            <dd class="col-sm-9 text-break">{{ job.last_folder or 'No disponible' }}</dd>
+        </dl>
+    </div>
+</section>
+
+{% if job.error_message or job.folder_errors %}
+<section class="card mb-4" aria-labelledby="discoveryErrorsHeading">
+    <div class="card-header">
+        <h2 class="h5 mb-0" id="discoveryErrorsHeading">Errores</h2>
+    </div>
+    <div class="card-body">
+        {% if job.error_message %}
+        <p class="mb-3">{{ job.error_message }}</p>
+        {% endif %}
+        {% if job.folder_errors %}
+        <div class="table-responsive">
+            <table class="table table-sm align-middle mb-0">
+                <thead>
+                    <tr><th>Ruta afectada</th><th>Estado</th><th>Motivo</th></tr>
+                </thead>
+                <tbody>
+                    {% for error in job.folder_errors %}
+                    <tr>
+                        <td class="text-break"><code>{{ error.path or error.relative_path or job.root_path }}</code></td>
+                        <td>{{ error.status }}</td>
+                        <td class="text-break">{{ error.error or 'Motivo no registrado.' }}</td>
+                    </tr>
+                    {% endfor %}
+                </tbody>
+            </table>
+        </div>
+        {% endif %}
+    </div>
+</section>
+{% endif %}
+{% endblock %}

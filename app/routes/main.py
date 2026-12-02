@@ -372,6 +372,7 @@ def scan_directory_progress():
     data = request.get_json()
     folder_path = data.get('folder_path')
     scan_subdirs = data.get('scan_subdirs', True)
+    file_types = data.get('file_types', ['images', 'videos', 'audio'])
     
     # Normalizar la ruta para manejar correctamente las barras en Windows
     folder_path = os.path.normpath(folder_path)
@@ -392,9 +393,9 @@ def scan_directory_progress():
             
             # Obtener las extensiones desde la base de datos
             extensions = {
-                'image': {ft.extension for ft in FileType.query.filter_by(type='image').all()},
-                'video': {ft.extension for ft in FileType.query.filter_by(type='video').all()},
-                'audio': {ft.extension for ft in FileType.query.filter_by(type='audio').all()}
+                'image': {ft.extension for ft in FileType.query.filter_by(type='image').all()} if 'images' in file_types else set(),
+                'video': {ft.extension for ft in FileType.query.filter_by(type='video').all()} if 'videos' in file_types else set(),
+                'audio': {ft.extension for ft in FileType.query.filter_by(type='audio').all()} if 'audio' in file_types else set()
             }
             
             # Cola para comunicación entre threads

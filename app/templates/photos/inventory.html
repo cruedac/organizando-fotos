@@ -4,9 +4,9 @@
 
 {% block content %}
 <div class="container py-3" id="inventoryDashboard"
-     data-roots-url="{{ url_for('photos.get_inventory_roots') }}"
-     data-folder-url="{{ url_for('photos.browse_inventory_folder', root_id=0) }}"
+     data-sources-url="{{ url_for('photos.get_discovery_analysis_sources') }}"
      data-jobs-url="{{ url_for('photos.get_inventory_dashboard_jobs') }}"
+     data-activity-url="{{ url_for('photos.get_multimedia_worker_activity', job_type='inventory', job_id=0) }}"
      data-overview-url="{{ url_for('photos.get_inventory_dashboard_overview') }}"
      data-files-url="{{ url_for('photos.get_inventory_dashboard_files') }}"
      data-duplicates-url="{{ url_for('photos.get_inventory_dashboard_duplicates') }}"
@@ -27,44 +27,113 @@
     </div>
 
     <div class="alert alert-info">
-        <strong>Área independiente del scanner antiguo.</strong>
+        <strong>Área independiente del análisis por carpetas.</strong>
         Este inventario guarda archivos y trabajos en sus propias tablas; no escribe
         en <code>photos_scan</code> ni <code>photos_scan_summary</code>.
     </div>
 
-    <section class="card mb-4" aria-labelledby="folderHeading">
-        <div class="card-header"><h2 class="h5 mb-0" id="folderHeading">1. Carpeta del servidor</h2></div>
+    <section class="card mb-4" aria-labelledby="discoveryHeading"
+             id="folderDiscovery"
+             data-roots-url="{{ url_for('photos.get_discovery_roots') }}"
+             data-register-url="{{ url_for('photos.register_inventory_discovery_root') }}"
+             data-jobs-url="{{ url_for('photos.start_inventory_discovery') }}"
+             data-job-url="{{ url_for('photos.get_inventory_discovery_job', job_id=0) }}"
+             data-job-detail-url="{{ url_for('photos.inventory_discovery_job_detail', job_id=0) }}"
+             data-activity-url="{{ url_for('photos.get_multimedia_worker_activity', job_type='discovery', job_id=0) }}"
+             data-analysis-sources-url="{{ url_for('photos.get_discovery_analysis_sources') }}"
+             data-resume-url="{{ url_for('photos.resume_inventory_discovery_job', job_id=0) }}"
+             data-stop-url="{{ url_for('photos.stop_inventory_discovery_job', job_id=0) }}"
+             data-reset-url="{{ url_for('photos.reset_multimedia_inventory') }}"
+             data-drives-url="{{ url_for('photos.get_discovery_folder_browser_drives') }}"
+             data-directories-url="{{ url_for('photos.get_discovery_folder_browser_directories') }}"
+             data-select-folder-url="{{ url_for('photos.select_discovery_folder_browser_directory') }}">
+        <div class="card-header">
+            <h2 class="h5 mb-0" id="discoveryHeading">Descubrimiento de carpetas</h2>
+        </div>
         <div class="card-body">
             <p class="small text-muted">
-                La carpeta se elige en el servidor donde se ejecuta Flask. En despliegues remotos,
-                configura las raíces autorizadas del servidor; el selector del navegador no da acceso
-                a las carpetas del ordenador cliente.
+                Explora carpetas accesibles desde este equipo. El descubrimiento solo enumera
+                entradas y no modifica los archivos originales.
             </p>
-            <div class="row g-3 align-items-end">
-                <div class="col-md-5">
-                    <label class="form-label" for="allowedRoot">Raíz autorizada</label>
-                    <select class="form-select" id="allowedRoot"></select>
+            <div class="row g-2 align-items-end mb-3">
+                <div class="col-lg-6">
+                    <label class="form-label" for="discoveryFolderPath">Seleccionar carpeta</label>
+                    <div class="input-group">
+                        <input class="form-control" id="discoveryFolderPath" autocomplete="off">
+                        <button class="btn btn-outline-primary" type="button" id="browseDiscoveryFolderBtn">
+                            Examinar
+                        </button>
+                    </div>
                 </div>
-                <div class="col-md-5">
-                    <label class="form-label" for="selectedFolder">Subcarpeta elegida</label>
-                    <input class="form-control" id="selectedFolder" readonly value="Selecciona una raíz">
-                    <input type="hidden" id="relativePath" value="">
+                <div class="col-lg-3">
+                    <label class="form-label" for="discoveryRootLabel">Nombre o etiqueta</label>
+                    <input class="form-control" id="discoveryRootLabel" maxlength="150">
                 </div>
-                <div class="col-md-2 d-grid">
-                    <button class="btn btn-outline-primary" type="button" id="browseFoldersBtn">
-                        <i class="bi bi-folder2-open"></i> Examinar
+                <div class="col-lg-3">
+                    <div class="form-check mb-2">
+                        <input class="form-check-input" type="checkbox" id="includeDiscoverySubfolders" checked>
+                        <label class="form-check-label" for="includeDiscoverySubfolders">Incluir todas las subcarpetas</label>
+                    </div>
+                </div>
+                <div class="col-12 d-flex gap-2">
+                    <button class="btn btn-outline-primary" type="button" id="registerDiscoveryRootBtn">
+                        Registrar carpeta
+                    </button>
+                    <button class="btn btn-primary" type="button" id="startDiscoveryBtn" disabled>
+                        Descubrir
                     </button>
                 </div>
             </div>
-            <div class="small text-muted mt-2" id="rootConfigurationHelp">
-                Las raíces disponibles las define el administrador en <code>MULTIMEDIA_ALLOWED_ROOTS</code>.
+            <div class="d-flex flex-wrap gap-2 mb-3">
+                <button class="btn btn-outline-danger" type="button" id="stopDiscoveryBtn" disabled>
+                    Parar proceso
+                </button>
+                <button class="btn btn-outline-primary" type="button" id="resumeDiscoveryBtn" disabled>
+                    Reiniciar proceso
+                </button>
+                <button class="btn btn-outline-danger ms-auto" type="button" id="resetInventoryBtn">
+                    Vaciar datos del inventario
+                </button>
             </div>
+            <div id="discoveryStatus" class="mb-3" aria-live="polite">
+                <span class="text-muted">Todavía no hay un descubrimiento seleccionado.</span>
+            </div>
+            <div class="alert alert-warning d-none" id="discoveryConnectionAlert"
+                 role="status" aria-live="polite"></div>
+            <div class="table-responsive">
+                <table class="table table-sm align-middle mb-0">
+                    <thead><tr><th>Carpeta</th><th>Ruta</th><th>Subcarpetas</th><th>Estado del descubrimiento</th><th>Disponibilidad</th><th>Carpetas conocidas</th><th>Archivos encontrados</th><th>Última comprobación</th><th>Acciones</th></tr></thead>
+                    <tbody id="discoveryRoots">
+                        <tr><td colspan="9" class="text-muted">Cargando carpetas registradas.</td></tr>
+                    </tbody>
+                </table>
+            </div>
+            <p class="form-text mb-0 mt-2">
+                «Ver #…» abre el detalle de ese trabajo de descubrimiento (progreso,
+                carpetas, archivos y errores). El número identifica el trabajo.
+                Los archivos encontrados corresponden al último descubrimiento.
+            </p>
         </div>
     </section>
 
     <section class="card mb-4" aria-labelledby="analysisHeading">
         <div class="card-header"><h2 class="h5 mb-0" id="analysisHeading">2. Análisis</h2></div>
         <div class="card-body">
+            <div class="mb-3">
+                <label class="form-label fw-semibold" for="analysisSourceSelector">
+                    Carpeta descubierta para analizar
+                </label>
+                <select class="form-select" id="analysisSourceSelector" disabled>
+                    <option value="">Cargando carpetas descubiertas…</option>
+                </select>
+                <div class="form-text" id="analysisSourceDetails">
+                    Selecciona una carpeta cuyo descubrimiento haya finalizado correctamente.
+                </div>
+                <div class="small text-warning mt-1 d-none" id="analysisSourceEmpty">
+                    Primero debe completarse correctamente el descubrimiento de carpetas.
+                </div>
+            </div>
+            <input type="hidden" id="relativePath" value="">
             <div class="row g-3">
                 <div class="col-lg-6">
                     <div class="border rounded p-3 h-100">
@@ -74,7 +143,7 @@
                         </div>
                         <p class="small text-muted mb-3">Por defecto se reutilizan hashes cuando el archivo no ha cambiado.</p>
                         <button class="btn btn-primary" type="button" id="startInventoryBtn" disabled>
-                            <i class="bi bi-play-fill"></i> Iniciar inventario
+                            <i class="bi bi-play-fill"></i> Iniciar inventario SHA-256
                         </button>
                     </div>
                 </div>
@@ -108,6 +177,8 @@
         </div>
         <div class="card-body">
             <div id="activeJobProgress" class="mb-3"></div>
+            <div class="alert alert-warning d-none mb-3" id="workerConnectionAlert"
+                 role="status" aria-live="polite"></div>
             <div class="table-responsive">
                 <table class="table table-sm align-middle mb-0">
                     <thead><tr><th>Tipo</th><th>Estado</th><th>Progreso</th><th>Tiempo</th><th>Error</th><th></th></tr></thead>
@@ -183,23 +254,24 @@
     </section>
 </div>
 
-<div class="modal fade" id="inventoryFolderModal" tabindex="-1" aria-labelledby="folderModalTitle" aria-hidden="true">
+<div class="modal fade" id="discoveryFolderBrowserModal" tabindex="-1" aria-labelledby="folderModalTitle" aria-hidden="true">
     <div class="modal-dialog modal-lg modal-dialog-scrollable">
         <div class="modal-content">
             <div class="modal-header">
-                <h2 class="modal-title h5" id="folderModalTitle">Seleccionar carpeta del servidor</h2>
+                <h2 class="modal-title h5" id="folderModalTitle">Explorar carpetas</h2>
                 <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Cerrar"></button>
             </div>
             <div class="modal-body">
                 <div class="d-flex gap-2 align-items-center mb-3">
-                    <button class="btn btn-sm btn-outline-secondary" id="folderParentBtn" type="button">Subir</button>
-                    <span class="small text-muted" id="folderCurrentPath"></span>
+                    <button class="btn btn-sm btn-outline-secondary" id="folderBrowserParentBtn" type="button">Volver</button>
+                    <span class="small text-muted text-break" id="folderBrowserCurrentPath"></span>
                 </div>
-                <div class="list-group" id="folderDirectoryList"></div>
+                <div class="list-group" id="folderBrowserDriveList"></div>
+                <div class="list-group" id="folderBrowserDirectoryList"></div>
             </div>
             <div class="modal-footer">
                 <button class="btn btn-secondary" type="button" data-bs-dismiss="modal">Cancelar</button>
-                <button class="btn btn-primary" type="button" id="selectCurrentFolderBtn">Usar esta carpeta</button>
+                <button class="btn btn-primary" type="button" id="selectCurrentBrowserFolderBtn" disabled>Seleccionar carpeta actual</button>
             </div>
         </div>
     </div>
@@ -208,4 +280,5 @@
 
 {% block scripts %}
 <script src="{{ url_for('static', filename='js/multimedia_inventory.js') }}"></script>
+<script src="{{ url_for('static', filename='js/multimedia_folder_discovery.js') }}"></script>
 {% endblock %}

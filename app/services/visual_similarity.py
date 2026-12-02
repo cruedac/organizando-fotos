@@ -78,6 +78,7 @@ def build_similar_groups(
     limit: int = 100,
     algorithm_version: int = 1,
     root_path: str | None = None,
+    allowed_directories: list[str] | None = None,
 ) -> list:
     """Build groups only when every pair of distinct fingerprints is similar."""
     if level not in ('very_high', 'high', 'moderate'):
@@ -103,7 +104,11 @@ def build_similar_groups(
         MultimediaFile.visual_dhash.isnot(None),
         MultimediaFile.visual_algorithm_version.isnot(None),
     )
-    if root_path is not None:
+    if allowed_directories is not None:
+        query = query.filter(
+            MultimediaFile.folder_path.in_(allowed_directories)
+        )
+    elif root_path is not None:
         prefix = root_path.rstrip(os.sep) + os.sep
         query = query.filter(or_(
             MultimediaFile.folder_path == root_path,

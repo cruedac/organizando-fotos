@@ -18,6 +18,9 @@ class Config:
     BASEDIR = os.path.abspath(os.path.dirname(__file__))
     SQLALCHEMY_DATABASE_URI = f"sqlite:///{os.path.join(BASEDIR, 'data', 'multimedia.db')}"
     SQLALCHEMY_TRACK_MODIFICATIONS = False
+    SQLALCHEMY_ENGINE_OPTIONS = {
+        'connect_args': {'timeout': 30},
+    }
     
     # Configuración de archivos
     # Permite analizar vídeos/fotos pesados sin abortar la petición (1 GB)

@@ -32,7 +32,7 @@ for i in range(3):
     print(f"  Creado: subdir/photo{i}.jpg")
 
 print(f"\n✅ Directorio de prueba listo: {test_dir}")
-print(f"\nPuedes usar esta ruta en el scanner:")
+print(f"\nPuedes usar esta ruta en Analizar contenido (/fotos):")
 print(f"  {test_dir}")
 print(f"\nPara limpiar después:")
 print(f"  rm -rf {test_dir}")

@@ -8,6 +8,10 @@ from .multimedia import (
     MultimediaDuplicateReview,
     MultimediaIndexJob,
     MultimediaOperationLock,
+    MultimediaRoot,
+    MultimediaFolder,
+    MultimediaDiscoveredFile,
+    MultimediaDiscoveryJob,
     MultimediaVisualJob,
 )
 from .movie import Movie
@@ -25,4 +29,8 @@ __all__ = [
     'MultimediaIndexJob',
     'MultimediaVisualJob',
     'MultimediaOperationLock',
+    'MultimediaRoot',
+    'MultimediaFolder',
+    'MultimediaDiscoveredFile',
+    'MultimediaDiscoveryJob',
 ]
