@@ -6,8 +6,6 @@ import os
 import re
 import sqlite3
 import subprocess
-import sys
-import sysconfig
 import threading
 import time
 import traceback
@@ -25,6 +23,8 @@ from app.models.multimedia import (
     MultimediaDiscoveredFile,
     MultimediaDuplicateReview,
     MultimediaFile,
+    MultimediaMetadata,
+    MultimediaMetadataJob,
     MultimediaFolder,
     MultimediaIndexJob,
     MultimediaOperationLock,
@@ -33,6 +33,7 @@ from app.models.multimedia import (
 )
 from app.services.multimedia_operation_lock import (
     acquire_operation_lock,
+    paths_overlap,
     release_operation_lock,
 )
 from app.services.multimedia_exclusions import (
@@ -45,6 +46,7 @@ from app.services.multimedia_worker_activity import (
     worker_activity_directory,
 )
 from app.services.multimedia_worker_process import (
+    worker_python_executable,
     WORKER_OWNER_TOKEN,
     _process_registry,
     _process_registry_lock,
@@ -238,25 +240,10 @@ def registered_roots_for_path(path: str) -> list:
     ]
 
 
-def _paths_overlap(first: str, second: str) -> bool:
-    if ntpath.isabs(first) and not os.path.isabs(first):
-        try:
-            return ntpath.commonpath((first, second)) in (first, second)
-        except ValueError:
-            return False
-    try:
-        return os.path.commonpath((first, second)) in (first, second)
-    except ValueError:
-        try:
-            return ntpath.commonpath((first, second)) in (first, second)
-        except ValueError:
-            return False
-
-
 def _assert_no_overlapping_operation(root_path: str) -> None:
     for lock in MultimediaOperationLock.query.all():
         existing_path = _normalize_configured_path(lock.root_path)
-        if _paths_overlap(root_path, existing_path):
+        if paths_overlap(root_path, existing_path):
             raise RuntimeError(
                 'Ya hay una operación multimedia activa en esta raíz o una carpeta contenida.'
             )
@@ -330,6 +317,14 @@ def _prune_obsolete_discovery_generations(root: MultimediaRoot) -> None:
                 model.discovery_generation,
             ).all()
         )
+    protected.update(
+        generation for (generation,) in db.session.query(
+            MultimediaMetadataJob.discovery_generation,
+        ).filter(
+            MultimediaMetadataJob.discovery_root_id == root.id,
+            MultimediaMetadataJob.status.in_(('pending', 'running', 'stopping')),
+        )
+    )
 
     generations = {
         generation
@@ -387,6 +382,9 @@ def create_discovery_job(
     root_id: int, *, recursive: bool = False, verification_path: str | None = None,
     automatic_sha_path: str | None = None,
 ) -> MultimediaDiscoveryJob:
+    from app.services.multimedia_metadata_jobs import recover_metadata_jobs
+
+    recover_metadata_jobs()
     recover_expired_discovery_jobs()
     root = MultimediaRoot.query.get(root_id)
     if root is None:
@@ -560,6 +558,9 @@ def recover_expired_discovery_jobs() -> int:
 
 
 def resume_discovery_job(job_id: int) -> MultimediaDiscoveryJob | None:
+    from app.services.multimedia_metadata_jobs import recover_metadata_jobs
+
+    recover_metadata_jobs()
     recover_expired_discovery_jobs()
     with _worker_registry_lock:
         if job_id in _active_worker_ids:
@@ -1088,6 +1089,19 @@ def _file_manifest_is_complete(job: MultimediaDiscoveryJob) -> bool:
 
 
 def _reconcile_confirmed_absences(root, generation):
+    observed = MultimediaDiscoveredFile.query.filter_by(
+        root_id=root.id, discovery_generation=generation,
+    )
+    changed = observed.join(
+        MultimediaMetadata, MultimediaMetadata.path == MultimediaDiscoveredFile.path,
+    ).filter(
+        MultimediaMetadata.origin == 'embedded',
+        (MultimediaMetadata.size_bytes != MultimediaDiscoveredFile.size_bytes)
+        | (MultimediaMetadata.mtime_ns != MultimediaDiscoveredFile.mtime_ns),
+    ).with_entities(MultimediaMetadata.id)
+    MultimediaMetadata.query.filter(MultimediaMetadata.id.in_(changed)).update(
+        {'status': 'outdated'}, synchronize_session=False,
+    )
     if root.active_generation is None:
         return
     old_files = MultimediaDiscoveredFile.query.filter_by(
@@ -1099,6 +1113,15 @@ def _reconcile_confirmed_absences(root, generation):
     confirmed_folders = MultimediaFolder.query.filter_by(
         root_id=root.id, discovery_generation=generation,
     ).with_entities(MultimediaFolder.path)
+    absent_paths = old_files.join(
+        MultimediaFolder, MultimediaFolder.id == MultimediaDiscoveredFile.folder_id,
+    ).filter(
+        MultimediaFolder.path.in_(confirmed_folders),
+        MultimediaDiscoveredFile.path.not_in(current_files),
+    ).with_entities(MultimediaDiscoveredFile.path)
+    MultimediaMetadata.query.filter(
+        MultimediaMetadata.path.in_(absent_paths)
+    ).update({'status': 'outdated'}, synchronize_session=False)
     absent = MultimediaFile.query.filter(
         MultimediaFile.path.in_(old_files.with_entities(MultimediaDiscoveredFile.path)),
         MultimediaFile.path.not_in(current_files),
@@ -1321,25 +1344,7 @@ def start_discovery_process(app, job_id: int) -> None:
             hide_password=False,
         )
         environment['MULTIMEDIA_WORKER_LOG_DIR'] = str(worker_activity_directory(app))
-        worker_executable = sys.executable
-        if os.name == 'nt':
-            base_executable = getattr(sys, '_base_executable', None)
-            if (
-                base_executable
-                and os.path.normcase(os.path.abspath(base_executable))
-                != os.path.normcase(os.path.abspath(sys.executable))
-            ):
-                worker_executable = base_executable
-                package_paths = [
-                    sysconfig.get_path('purelib'),
-                    sysconfig.get_path('platlib'),
-                ]
-                existing_pythonpath = environment.get('PYTHONPATH')
-                if existing_pythonpath:
-                    package_paths.append(existing_pythonpath)
-                environment['PYTHONPATH'] = os.pathsep.join(
-                    path for path in package_paths if path
-                )
+        worker_executable = worker_python_executable(environment)
         process = subprocess.Popen(
             [
                 worker_executable,

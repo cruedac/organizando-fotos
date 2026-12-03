@@ -13,6 +13,8 @@ from .multimedia import (
     MultimediaDiscoveredFile,
     MultimediaDiscoveryJob,
     MultimediaVisualJob,
+    MultimediaMetadata,
+    MultimediaMetadataJob,
 )
 from .movie import Movie
 
@@ -33,4 +35,6 @@ __all__ = [
     'MultimediaFolder',
     'MultimediaDiscoveredFile',
     'MultimediaDiscoveryJob',
+    'MultimediaMetadata',
+    'MultimediaMetadataJob',
 ]

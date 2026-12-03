@@ -25,6 +25,8 @@ class FileType(db.Model):
 
 def init_existing_tables(app):
     """Sincroniza los modelos con las tablas existentes en la base de datos"""
+    from app.models.multimedia import METADATA_TABLES
+
     with app.app_context():
         # Obtener el inspector de SQLAlchemy
         inspector = inspect(db.engine)
@@ -34,7 +36,7 @@ def init_existing_tables(app):
         
         # Buscar tablas dinámicas (excluyendo las tablas del sistema)
         for table_name in existing_tables:
-            if table_name not in [
+            if table_name not in METADATA_TABLES and table_name not in [
                 'file_types',
                 'dynamic_table',
                 'table_field',

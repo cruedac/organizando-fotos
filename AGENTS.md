@@ -21,9 +21,8 @@
 
 - Los archivos multimedia originales son de solo lectura.
 - Nunca eliminar, mover, renombrar ni modificar originales.
-- La aplicación todavía no está en producción.
-- Los datos del inventario son regenerables.
-- Evitar compatibilidad innecesaria con inventarios antiguos.
+- Hasta la entrada en producción, priorizar una arquitectura limpia, simple y rápida. Eliminar código obsoleto y datos duplicados cuando conservar la compatibilidad con inventarios históricos regenerables añada complejidad o mantenimiento.
+- El propietario efectuará manualmente el vaciado del inventario cuando sea necesario. Este criterio excluye los archivos originales, las decisiones manuales de revisión y cualquier dato ajeno al inventario.
 - No ejecutar vaciados reales sin autorización.
 - No modificar las tablas legacy photos_scan y photos_scan_summary sin autorización.
 - No modificar .env ni exponer credenciales.

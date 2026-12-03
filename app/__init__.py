@@ -76,6 +76,9 @@ def create_app(config_class=Config):
         upgrade as upgrade_multimedia_verification,
     )
     from migrations.add_multimedia_automatic_sha import upgrade as upgrade_multimedia_automatic_sha
+    from migrations.add_multimedia_metadata import upgrade as upgrade_multimedia_metadata
+    from migrations.add_multimedia_metadata_workers import upgrade as upgrade_multimedia_metadata_workers
+    from app.services.multimedia_metadata_jobs import recover_metadata_jobs
     from migrations.add_analysis_discovery_source import (
         upgrade as upgrade_analysis_discovery_source,
     )
@@ -97,10 +100,13 @@ def create_app(config_class=Config):
         upgrade_multimedia_automatic_sha(db.engine)
         upgrade_analysis_discovery_source(db.engine)
         upgrade_multimedia_worker_monitoring(db.engine)
+        upgrade_multimedia_metadata(db.engine)
+        upgrade_multimedia_metadata_workers(db.engine)
         db.create_all()
         recover_expired_index_jobs()
         recover_expired_visual_jobs()
         recover_expired_discovery_jobs()
+        recover_metadata_jobs()
     from .models.database import (
         ensure_table_field_description_column,
         ensure_photos_scan_table,

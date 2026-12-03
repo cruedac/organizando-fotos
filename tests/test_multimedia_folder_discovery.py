@@ -1288,11 +1288,18 @@ class MultimediaFolderDiscoveryTestCase(unittest.TestCase):
 
     def test_discovery_never_calls_indexing_visual_or_thumbnail_services(self):
         root_id = self.register_root()
+        open_path = Path.open
+
+        def guard_media_open(path, *args, **kwargs):
+            if self.root_one in path.parents:
+                raise AssertionError('discovery must not open original files')
+            return open_path(path, *args, **kwargs)
+
         with patch(
             'app.services.multimedia_indexer.calculate_sha256',
             side_effect=AssertionError('discovery must not hash'),
         ) as calculate_hash, patch(
-            'app.services.multimedia_indexer._extract_image_metadata',
+            'app.services.multimedia_metadata._extract_paths',
             side_effect=AssertionError('discovery must not read metadata'),
         ) as extract_metadata, patch(
             'app.services.media_metadata.read_image_metadata',
@@ -1304,7 +1311,8 @@ class MultimediaFolderDiscoveryTestCase(unittest.TestCase):
             'app.services.duplicate_review.get_thumbnail_path',
             side_effect=AssertionError('discovery must not make thumbnails'),
         ) as thumbnail:
-            job = self.start_and_run(root_id)
+            with patch.object(Path, 'open', guard_media_open):
+                job = self.start_and_run(root_id)
 
         self.assertEqual(job.status, 'completed')
         calculate_hash.assert_not_called()

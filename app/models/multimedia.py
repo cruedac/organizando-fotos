@@ -4,6 +4,10 @@ from sqlalchemy import Index, UniqueConstraint
 
 from app import db
 
+METADATA_TABLES = frozenset({
+    'multimedia_metadata', 'multimedia_metadata_job', 'multimedia_metadata_checkpoint',
+})
+
 
 class MultimediaFile(db.Model):
     """Persistent inventory record for one multimedia file path."""
@@ -19,12 +23,6 @@ class MultimediaFile(db.Model):
     size_bytes = db.Column(db.BigInteger)
     mtime_ns = db.Column(db.BigInteger)
     sha256 = db.Column(db.String(64), index=True)
-    width = db.Column(db.Integer)
-    height = db.Column(db.Integer)
-    format = db.Column(db.String(30))
-    captured_at = db.Column(db.DateTime)
-    camera_make = db.Column(db.String(100))
-    camera_model = db.Column(db.String(150))
     indexed_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow)
     last_seen_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow)
     last_seen_token = db.Column(db.String(36), index=True)
@@ -57,6 +55,105 @@ class MultimediaDuplicateReview(db.Model):
     sha256 = db.Column(db.String(64), nullable=False, index=True)
     decision = db.Column(db.String(16), nullable=False)
     updated_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow)
+
+
+class MultimediaMetadata(db.Model):
+    """Metadata for a manifested path, including paths not hashed yet."""
+
+    __tablename__ = 'multimedia_metadata'
+    __table_args__ = (
+        UniqueConstraint('path', 'origin', name='uq_multimedia_metadata_path_origin'),
+        Index('ix_multimedia_metadata_content', 'sha256', 'profile_version', 'origin'),
+    )
+
+    id = db.Column(db.Integer, primary_key=True)
+    path = db.Column(db.String(1024), nullable=False)
+    origin = db.Column(db.String(16), nullable=False, default='embedded')
+    sidecar_path = db.Column(db.String(1024))
+    status = db.Column(db.String(20), nullable=False, default='pending')
+    error_code = db.Column(db.String(48))
+    size_bytes = db.Column(db.BigInteger, nullable=False)
+    mtime_ns = db.Column(db.BigInteger, nullable=False)
+    sha256 = db.Column(db.String(64))
+    exiftool_version = db.Column(db.String(32))
+    profile_version = db.Column(db.Integer, nullable=False)
+    processed_at = db.Column(db.DateTime)
+    file_type = db.Column(db.String(32))
+    camera_make = db.Column(db.String(128))
+    camera_model = db.Column(db.String(128))
+    lens_model = db.Column(db.String(256))
+    width = db.Column(db.Integer)
+    height = db.Column(db.Integer)
+    orientation = db.Column(db.Integer)
+    iso = db.Column(db.Integer)
+    aperture = db.Column(db.Float)
+    exposure_seconds = db.Column(db.Float)
+    focal_length_mm = db.Column(db.Float)
+    captured_at = db.Column(db.DateTime)
+    captured_at_utc = db.Column(db.DateTime)
+    capture_source = db.Column(db.String(128))
+    capture_timezone = db.Column(db.String(16))
+    capture_offset = db.Column(db.String(8))
+    latitude = db.Column(db.Float)
+    longitude = db.Column(db.Float)
+    altitude_m = db.Column(db.Float)
+    duration_seconds = db.Column(db.Float)
+    frame_rate = db.Column(db.Float)
+    rotation = db.Column(db.Float)
+    video_codec = db.Column(db.String(64))
+    audio_codec = db.Column(db.String(64))
+    audio_channels = db.Column(db.Integer)
+    payload = db.Column(db.JSON)
+
+
+class MultimediaMetadataJob(db.Model):
+    """Durable metadata extraction job pinned to a discovery generation."""
+
+    __tablename__ = 'multimedia_metadata_job'
+
+    id = db.Column(db.Integer, primary_key=True)
+    root_path = db.Column(db.String(1024), nullable=False)
+    discovery_root_id = db.Column(db.Integer, nullable=False)
+    discovery_generation = db.Column(db.Integer, nullable=False)
+    discovery_folder_id = db.Column(db.Integer, nullable=False)
+    status = db.Column(db.String(24), nullable=False, default='pending', index=True)
+    force_extraction = db.Column(db.Boolean, nullable=False, default=False)
+    scan_token = db.Column(db.String(36))
+    lease_expires_at = db.Column(db.DateTime)
+    worker_pid = db.Column(db.Integer)
+    worker_process_started_at = db.Column(db.BigInteger)
+    heartbeat_at = db.Column(db.DateTime)
+    cancel_requested_at = db.Column(db.DateTime)
+    current_folder = db.Column(db.String(1024))
+    current_batch = db.Column(db.Integer, nullable=False, default=0)
+    files_extracted = db.Column(db.Integer, nullable=False, default=0)
+    files_without_metadata = db.Column(db.Integer, nullable=False, default=0)
+    warnings_count = db.Column(db.Integer, nullable=False, default=0)
+    elapsed_seconds = db.Column(db.Float, nullable=False, default=0)
+    attempt_started_at = db.Column(db.DateTime)
+    files_found = db.Column(db.Integer, nullable=False, default=0)
+    files_processed = db.Column(db.Integer, nullable=False, default=0)
+    files_skipped = db.Column(db.Integer, nullable=False, default=0)
+    files_with_errors = db.Column(db.Integer, nullable=False, default=0)
+    last_path = db.Column(db.String(1024))
+    error_code = db.Column(db.String(48))
+    created_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow)
+    updated_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow)
+    started_at = db.Column(db.DateTime)
+    finished_at = db.Column(db.DateTime)
+
+
+class MultimediaMetadataCheckpoint(db.Model):
+    """Result committed in the same transaction as the file metadata."""
+
+    __tablename__ = 'multimedia_metadata_checkpoint'
+
+    job_id = db.Column(db.Integer, db.ForeignKey('multimedia_metadata_job.id', ondelete='CASCADE'),
+                       primary_key=True)
+    file_id = db.Column(db.Integer, primary_key=True)
+    outcome = db.Column(db.String(24), nullable=False)
+    warning_count = db.Column(db.Integer, nullable=False, default=0)
+    error_code = db.Column(db.String(48))
 
 
 class MultimediaIndexJob(db.Model):

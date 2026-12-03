@@ -154,9 +154,11 @@ def _integer_query_arg(name, default=None):
 
 def _ensure_root_idle(root_path: str, excluded_job=None) -> None:
     from app.services.multimedia_indexer import recover_expired_index_jobs
+    from app.services.multimedia_metadata_jobs import recover_metadata_jobs
     from app.services.visual_indexer import recover_expired_visual_jobs
 
     recover_expired_index_jobs()
+    recover_metadata_jobs()
     recover_expired_visual_jobs()
     target_path = os.path.normcase(os.path.normpath(root_path))
     active_jobs = [
@@ -240,6 +242,147 @@ def start_multimedia_index():
         'progress_url': url_for('photos.get_multimedia_index_job', job_id=job.id),
         'resume_url': url_for('photos.resume_multimedia_index_job', job_id=job.id),
     }), 202
+
+
+@bp.route('/api/inventory/metadata/jobs', methods=['POST'])
+def start_multimedia_metadata():
+    from app.services.multimedia_metadata import MetadataError
+    from app.services.multimedia_metadata_jobs import create_metadata_job, serialize_metadata_job
+    from app.services.multimedia_metadata_worker import start_metadata_process
+    from app.services.multimedia_metadata_view import metadata_blocker
+
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict) or type(data.get('generation')) is not int:
+        return jsonify({'error': 'Se requiere la generación activa.'}), 400
+    force = data.get('force', False)
+    if type(force) is not bool:
+        return jsonify({'error': 'force debe ser booleano.'}), 400
+    source = None
+    try:
+        source = _validated_analysis_source(data)
+        if not folder_access_allowed(current_app.config, str(source['path'])):
+            abort(403)
+        _ensure_root_idle(str(source['path']))
+        job = create_metadata_job(
+            source['root'].id, source['job'].generation, source['folder'].id, force=force,
+        )
+    except DiscoverySourceError:
+        return jsonify({'error': 'active_manifest_unavailable'}), 409
+    except (ValueError, OSError):
+        return jsonify({'error': 'invalid_metadata_scope'}), 400
+    except RuntimeError as exc:
+        blocker = metadata_blocker(source['root'].root_path) if source else None
+        return jsonify({
+            'error': str(exc) if type(exc) is MetadataError else 'overlapping_operation',
+            'blocker': blocker,
+        }), 409
+    try:
+        start_metadata_process(current_app._get_current_object(), job.id)
+    except MetadataError as exc:
+        return jsonify({'error': str(exc), 'job_id': job.id}), 503
+    return jsonify({
+        'job': serialize_metadata_job(job),
+        'progress_url': url_for('photos.get_multimedia_metadata_job', job_id=job.id),
+    }), 202
+
+
+@bp.route('/api/inventory/metadata', methods=['GET'])
+def get_multimedia_metadata_overview():
+    from app.services.multimedia_metadata_view import metadata_overview
+
+    try:
+        root_id = _integer_query_arg('root_id')
+        generation = _integer_query_arg('generation')
+        page = _integer_query_arg('page', 1)
+        if root_id is None or generation is None or page < 1:
+            raise ValueError
+        source = get_discovery_source(root_id, request.args.get('path', ''))
+        if source['job'].generation != generation:
+            raise DiscoverySourceError('La generación activa cambió.')
+    except DiscoverySourceError:
+        return jsonify({'error': 'active_manifest_unavailable'}), 409
+    except ValueError:
+        return jsonify({'error': 'invalid_metadata_scope'}), 400
+    return jsonify(metadata_overview(source, page))
+
+
+@bp.route('/inventory/metadata/files/<int:file_id>')
+def view_multimedia_file_metadata(file_id):
+    from app.services.multimedia_metadata_view import STATUS_LABELS, get_file_metadata
+
+    result = get_file_metadata(file_id)
+    if result is None:
+        abort(404)
+    file, metadata, state = result
+    return render_template(
+        'photos/metadata_detail.html', file=file, metadata=metadata,
+        state=state, status_label=STATUS_LABELS[state],
+    )
+
+
+@bp.route('/api/inventory/metadata/jobs/<int:job_id>', methods=['GET'])
+def get_multimedia_metadata_job(job_id):
+    from app.models.multimedia import MultimediaMetadataJob
+    from app.services.multimedia_metadata_jobs import recover_metadata_jobs, serialize_metadata_job
+
+    recover_metadata_jobs()
+    job = db.session.get(MultimediaMetadataJob, job_id)
+    if job is None:
+        abort(404)
+    return jsonify({'job': serialize_metadata_job(job)})
+
+
+@bp.route('/api/inventory/metadata/jobs/<int:job_id>/stop', methods=['POST'])
+def stop_multimedia_metadata_job(job_id):
+    from app.services.multimedia_metadata_jobs import serialize_metadata_job, stop_metadata_job
+
+    job = stop_metadata_job(job_id)
+    if job is None:
+        abort(404)
+    return jsonify({'job': serialize_metadata_job(job)}), 202 if job.status == 'stopping' else 200
+
+
+@bp.route('/api/inventory/metadata/jobs/<int:job_id>/resume', methods=['POST'])
+def resume_multimedia_metadata_job(job_id):
+    from app.services.multimedia_metadata import MetadataError
+    from app.services.multimedia_metadata_jobs import resume_metadata_job, serialize_metadata_job
+    from app.services.multimedia_metadata_worker import start_metadata_process
+
+    try:
+        job = resume_metadata_job(job_id)
+    except (DiscoverySourceError, ValueError):
+        return jsonify({'error': 'active_manifest_unavailable'}), 409
+    except MetadataError as exc:
+        return jsonify({'error': str(exc)}), 409
+    if job is None:
+        abort(404)
+    try:
+        start_metadata_process(current_app._get_current_object(), job.id)
+    except MetadataError as exc:
+        return jsonify({'error': str(exc), 'job_id': job.id}), 503
+    return jsonify({'job': serialize_metadata_job(job)}), 202
+
+
+@bp.route('/api/inventory/metadata/jobs/<int:job_id>/errors', methods=['GET'])
+def get_multimedia_metadata_errors(job_id):
+    from app.models.multimedia import MultimediaMetadataCheckpoint, MultimediaMetadataJob
+
+    if db.session.get(MultimediaMetadataJob, job_id) is None:
+        abort(404)
+    try:
+        limit = _integer_query_arg('limit', 50)
+        after = _integer_query_arg('after', 0)
+        if not 1 <= limit <= 200 or after < 0:
+            raise ValueError
+    except ValueError:
+        return jsonify({'error': 'Paginación no válida.'}), 400
+    checkpoints = MultimediaMetadataCheckpoint.query.filter_by(job_id=job_id, outcome='error').filter(
+        MultimediaMetadataCheckpoint.file_id > after,
+    ).order_by(MultimediaMetadataCheckpoint.file_id).limit(limit + 1).all()
+    return jsonify({
+        'errors': [{'file_id': row.file_id, 'code': row.error_code} for row in checkpoints[:limit]],
+        'next_after': checkpoints[limit - 1].file_id if len(checkpoints) > limit else None,
+    })
 
 
 @bp.route('/api/inventory/jobs/<int:job_id>', methods=['GET'])

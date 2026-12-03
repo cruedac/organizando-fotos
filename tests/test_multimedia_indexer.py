@@ -7,7 +7,6 @@ import unittest
 from datetime import datetime, timedelta
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
-from types import SimpleNamespace
 from unittest.mock import patch
 
 from PIL import Image
@@ -317,14 +316,17 @@ class MultimediaIndexerTestCase(unittest.TestCase):
             release.set()
             self.assertTrue(finished.wait(2))
 
-    def test_new_file_hash_metadata_and_original_are_preserved(self):
+    def test_jpeg_is_hashed_without_image_parsers_and_preserves_original(self):
         image_path = self.root / 'image.jpg'
         Image.new('RGB', (32, 18), 'purple').save(image_path)
         original_bytes = image_path.read_bytes()
         original_mtime = image_path.stat().st_mtime_ns
         expected_hash = hashlib.sha256(original_bytes).hexdigest()
 
-        job_id, status, found, processed, skipped = self.run_index()
+        with patch('PIL.Image.open', side_effect=AssertionError('Pillow invoked')), patch(
+            'rawpy.imread', side_effect=AssertionError('rawpy invoked'),
+        ):
+            job_id, status, found, processed, skipped = self.run_index()
 
         self.assertEqual(status, 'completed')
         self.assertEqual((found, processed, skipped), (1, 1, 0))
@@ -333,7 +335,6 @@ class MultimediaIndexerTestCase(unittest.TestCase):
                 os.path.normpath(str(image_path))
             )).one()
             self.assertEqual(record.sha256, expected_hash)
-            self.assertEqual((record.width, record.height), (32, 18))
             self.assertEqual(record.status, 'indexed')
             self.assertEqual(MultimediaIndexJob.query.get(job_id).status, 'completed')
             self.assertEqual(MultimediaOperationLock.query.count(), 0)
@@ -377,7 +378,7 @@ class MultimediaIndexerTestCase(unittest.TestCase):
             discovery.file_manifest_version = 0
             db.session.commit()
 
-        with self.assertRaisesRegex(DiscoveryManifestError, 'versión 1'):
+        with self.assertRaisesRegex(DiscoveryManifestError, 'Completa correctamente el descubrimiento'):
             self.create_job_from_source(source)
 
         with self.app.app_context():
@@ -392,7 +393,7 @@ class MultimediaIndexerTestCase(unittest.TestCase):
             ).delete()
             db.session.commit()
 
-        with self.assertRaisesRegex(DiscoveryManifestError, 'incompleto'):
+        with self.assertRaisesRegex(DiscoveryManifestError, 'manifiesto activo no coincide'):
             self.create_job_from_source(source)
 
     def test_selected_nonrecursive_scope_excludes_undiscovered_subfolders(self):
@@ -681,10 +682,10 @@ class MultimediaIndexerTestCase(unittest.TestCase):
 
         original_hash = calculate_sha256
 
-        def fail_one_file(path, heartbeat=None):
+        def fail_one_file(path, heartbeat=None, *, expected_stat=None):
             if path.name == 'unreadable.jpg':
                 raise PermissionError('permission denied in test')
-            return original_hash(path, heartbeat)
+            return original_hash(path, heartbeat, expected_stat=expected_stat)
 
         with patch('app.services.multimedia_indexer.calculate_sha256', side_effect=fail_one_file):
             _, status, found, processed, _ = self.run_index()
@@ -697,35 +698,13 @@ class MultimediaIndexerTestCase(unittest.TestCase):
             self.assertIn('permission denied', records['unreadable.jpg'].error_message)
             self.assertEqual(records['readable.mp3'].status, 'indexed')
 
-    def test_unreadable_image_format_is_still_hashed(self):
+    def test_raw_is_hashed_without_image_parsers(self):
         raw_file = self.root / 'camera-file.cr2'
-        raw_file.write_bytes(b'not a decodable RAW preview')
+        original = b'RAW fixture without a decodable preview'
+        raw_file.write_bytes(original)
 
-        self.run_index()
-
-        with self.app.app_context():
-            record = MultimediaFile.query.one()
-            self.assertEqual(record.status, 'indexed')
-            self.assertEqual(record.sha256, hashlib.sha256(raw_file.read_bytes()).hexdigest())
-            self.assertIsNone(record.width)
-            self.assertIsNone(record.height)
-
-    def test_rawpy_without_metadata_attribute_does_not_fail_inventory(self):
-        raw_file = self.root / 'camera-file.cr2'
-        raw_file.write_bytes(b'RAW file bytes')
-
-        class RawImageWithoutMetadata:
-            sizes = SimpleNamespace(width=6000, height=4000)
-
-            def __enter__(self):
-                return self
-
-            def __exit__(self, exc_type, exc_value, traceback):
-                return False
-
-        with patch(
-            'app.services.multimedia_indexer.rawpy.imread',
-            return_value=RawImageWithoutMetadata(),
+        with patch('PIL.Image.open', side_effect=AssertionError('Pillow invoked')), patch(
+            'rawpy.imread', side_effect=AssertionError('rawpy invoked'),
         ):
             _, status, found, processed, skipped = self.run_index()
 
@@ -733,11 +712,9 @@ class MultimediaIndexerTestCase(unittest.TestCase):
         self.assertEqual((found, processed, skipped), (1, 1, 0))
         with self.app.app_context():
             record = MultimediaFile.query.one()
-            self.assertEqual(
-                record.sha256,
-                hashlib.sha256(raw_file.read_bytes()).hexdigest(),
-            )
-            self.assertEqual((record.width, record.height), (6000, 4000))
+            self.assertEqual(record.status, 'indexed')
+            self.assertEqual(record.sha256, hashlib.sha256(original).hexdigest())
+        self.assertEqual(raw_file.read_bytes(), original)
 
     def test_job_api_starts_and_persists_progress(self):
         (self.root / 'api.jpg').write_bytes(b'api image bytes')

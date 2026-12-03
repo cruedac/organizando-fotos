@@ -2,13 +2,16 @@
 from sqlalchemy import text
 
 from app import db
-from app.models.multimedia import MultimediaDiscoveryJob
+from app.models.multimedia import MultimediaDiscoveryJob, MultimediaMetadataJob
 from app.services.multimedia_folder_discovery import (
     recover_expired_discovery_jobs,
     stop_discovery_job,
 )
 
 INVENTORY_TABLES = (
+    'multimedia_metadata_checkpoint',
+    'multimedia_metadata',
+    'multimedia_metadata_job',
     'multimedia_duplicate_review',
     'multimedia_visual_job',
     'multimedia_index_job',
@@ -23,6 +26,11 @@ INVENTORY_TABLES = (
 
 def clear_multimedia_inventory() -> dict:
     """Stop discoverers, refuse unsafe legacy workers, then delete atomically."""
+    from app.services.multimedia_metadata_jobs import ACTIVE, recover_metadata_jobs
+
+    recover_metadata_jobs()
+    if MultimediaMetadataJob.query.filter(MultimediaMetadataJob.status.in_(ACTIVE)).first():
+        raise RuntimeError('No se puede limpiar: hay un worker de metadatos activo.')
     recover_expired_discovery_jobs()
     active_discoveries = MultimediaDiscoveryJob.query.filter(
         MultimediaDiscoveryJob.status.in_(('pending', 'running', 'stopping'))
@@ -38,6 +46,7 @@ def clear_multimedia_inventory() -> dict:
                 'multimedia_index_job',
                 'multimedia_visual_job',
                 'multimedia_discovery_job',
+                'multimedia_metadata_job',
             ):
                 active[table_name] = connection.execute(text(
                     'SELECT id FROM {} WHERE status IN '

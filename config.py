@@ -55,3 +55,6 @@ class Config:
         if path.strip()
     ]
     VISUAL_ANALYSIS_ENABLED = True
+    MULTIMEDIA_EXIFTOOL = os.getenv('MULTIMEDIA_EXIFTOOL', r'C:\Herramientas\ExifTool\exiftool.exe')
+    MULTIMEDIA_METADATA_BATCH_SIZE = 25
+    MULTIMEDIA_METADATA_BATCH_TIMEOUT = 30

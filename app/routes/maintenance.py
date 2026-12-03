@@ -1,5 +1,6 @@
 from flask import Blueprint, render_template, request, redirect, url_for, flash, jsonify, send_file, current_app
 from sqlalchemy import func, text
+from sqlalchemy.exc import SQLAlchemyError
 from app.models.database import (
     db,
     FileType,
@@ -13,6 +14,7 @@ from app.services.media_metadata import format_size
 from app.services.file_type_cache import clear_extensions_cache
 from app.services.support_type_cache import clear_support_types_cache
 from app.models.movie import Movie
+from app.models.multimedia import METADATA_TABLES
 from sqlalchemy import inspect
 from pathlib import Path
 import shutil
@@ -66,6 +68,13 @@ def _get_database_info():
 
 
 def _resolve_table_actions(table_name: str) -> dict:
+    if table_name.casefold() in METADATA_TABLES:
+        return {
+            'has_action': True, 'label': 'Consultar',
+            'url': url_for('maintenance.view_table', table_name=table_name),
+            'can_drop': False, 'is_system': True,
+        }
+
     system_tables = {'sqlite_sequence', 'dynamic_table', 'table_field'}
 
     if table_name in system_tables:
@@ -185,8 +194,28 @@ def _export_table_csv(table_name: str):
     return buffer, 'text/csv', filename
 
 
+def _protect_metadata_sql(action, name, detail, database, trigger):
+    table_actions = {
+        sqlite3.SQLITE_INSERT, sqlite3.SQLITE_UPDATE, sqlite3.SQLITE_DELETE,
+        sqlite3.SQLITE_DROP_TABLE, sqlite3.SQLITE_DROP_TEMP_TABLE,
+    }
+    related_actions = {
+        sqlite3.SQLITE_ALTER_TABLE, sqlite3.SQLITE_CREATE_INDEX, sqlite3.SQLITE_DROP_INDEX,
+        sqlite3.SQLITE_CREATE_TRIGGER, sqlite3.SQLITE_DROP_TRIGGER,
+    }
+    if (
+        action in table_actions and (name or '').casefold() in METADATA_TABLES
+        or action in related_actions and (detail or '').casefold() in METADATA_TABLES
+        or action == sqlite3.SQLITE_PRAGMA and (name or '').casefold() == 'writable_schema'
+    ):
+        return sqlite3.SQLITE_DENY
+    return sqlite3.SQLITE_OK
+
+
 def _import_table_sql(table_name: str, sql_content: str, replace_existing: bool = False):
     """Importa datos SQL a una tabla específica."""
+    if table_name.casefold() in METADATA_TABLES:
+        return {'success': False, 'message': 'La tabla de metadatos está protegida.'}
     try:
         # Verificar que la tabla existe
         inspector = inspect(db.engine)
@@ -205,14 +234,18 @@ def _import_table_sql(table_name: str, sql_content: str, replace_existing: bool 
         executed = 0
         with db.engine.connect() as conn:
             with conn.begin():
-                for statement in statements:
-                    if statement:
-                        try:
-                            conn.execute(text(statement))
-                            executed += 1
-                        except Exception as stmt_exc:
-                            current_app.logger.warning(f'Error ejecutando statement: {stmt_exc}')
-                            continue
+                driver = conn.connection.driver_connection
+                driver.set_authorizer(_protect_metadata_sql)
+                try:
+                    for statement in statements:
+                        if statement:
+                            try:
+                                conn.execute(text(statement))
+                                executed += 1
+                            except SQLAlchemyError:
+                                current_app.logger.warning('No se pudo ejecutar una sentencia de importación.')
+                finally:
+                    driver.set_authorizer(None)
 
         return {'success': True, 'message': f'{executed} sentencias SQL ejecutadas correctamente.'}
 
@@ -222,6 +255,8 @@ def _import_table_sql(table_name: str, sql_content: str, replace_existing: bool 
 
 def _import_table_csv(table_name: str, csv_content: str, replace_existing: bool = False):
     """Importa datos CSV a una tabla específica."""
+    if table_name.casefold() in METADATA_TABLES:
+        return {'success': False, 'message': 'La tabla de metadatos está protegida.'}
     try:
         # Verificar que la tabla existe
         inspector = inspect(db.engine)

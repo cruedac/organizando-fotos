@@ -218,7 +218,7 @@ class DuplicateReviewTestCase(unittest.TestCase):
                 'video',
                 'test-scan',
                 lambda: None,
-                force_rehash=True,
+                verification_job_id=1,
             )
             db.session.commit()
             self.assertEqual(result, 'processed')
@@ -240,7 +240,7 @@ class DuplicateReviewTestCase(unittest.TestCase):
         )
         from app.services.multimedia_indexer import _index_file
         with self.app.app_context():
-            _index_file(source, 'video', 'test-scan', lambda: None, force_rehash=True)
+            _index_file(source, 'video', 'test-scan', lambda: None, verification_job_id=1)
             db.session.commit()
             self.assertIsNone(
                 MultimediaDuplicateReview.query.filter_by(file_id=file_id).first()
@@ -309,7 +309,7 @@ class DuplicateReviewTestCase(unittest.TestCase):
         Image.new('RGB', (32, 24), 'green').save(image_path)
         from app.services.multimedia_indexer import _index_file
         with self.app.app_context():
-            _index_file(image_path, 'image', 'new-scan', lambda: None, force_rehash=True)
+            _index_file(image_path, 'image', 'new-scan', lambda: None, verification_job_id=1)
             db.session.commit()
             new_preview = get_thumbnail_path(self.app.config, file_id)
         self.assertNotEqual(old_preview, new_preview)

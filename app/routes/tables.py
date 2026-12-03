@@ -1,5 +1,6 @@
-from flask import Blueprint, render_template, request, redirect, url_for, flash, jsonify
+from flask import Blueprint, render_template, request, redirect, url_for, flash, jsonify, abort
 from app.models.database import db, DynamicTable, TableField
+from app.models.multimedia import METADATA_TABLES
 from sqlalchemy import inspect, text
 import re
 from typing import Dict, Any, List
@@ -7,6 +8,14 @@ import os
 from pathlib import Path
 
 bp = Blueprint('tables', __name__, url_prefix='/tables')
+
+
+@bp.before_request
+def protect_registered_metadata_tables():
+    if request.method == 'POST' and (table_id := (request.view_args or {}).get('table_id')):
+        table = db.session.get(DynamicTable, table_id)
+        if table and table.name.casefold() in METADATA_TABLES:
+            abort(403)
 
 
 SQL_TYPE_MAP = {
@@ -128,6 +137,10 @@ def create_table():
         
         if not _is_valid_identifier(name):
             flash('El nombre de la tabla solo puede contener letras, números y guiones bajos y debe comenzar con una letra.', 'error')
+            return redirect(url_for('tables.create_table'))
+
+        if name in METADATA_TABLES:
+            flash('La tabla de metadatos está protegida.', 'error')
             return redirect(url_for('tables.create_table'))
 
         # Verificar si ya existe la tabla

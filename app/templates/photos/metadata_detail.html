@@ -1,0 +1,83 @@
+{% extends 'base.html' %}
+{% block title %}Metadatos multimedia{% endblock %}
+{% macro fields(items) %}
+<dl class="row mb-3">
+    {% for label, value in items %}
+    <dt class="col-sm-4">{{ label }}</dt>
+    <dd class="col-sm-8 text-break">{{ value if value is not none and value != '' else '—' }}</dd>
+    {% endfor %}
+</dl>
+{% endmacro %}
+{% block content %}
+<div class="container py-3">
+    <a class="btn btn-sm btn-outline-secondary mb-3" href="{{ url_for('photos.inventory_dashboard') }}#metadataPanel">Volver al inventario</a>
+    <h1 class="h3 text-break">{{ file.filename }}</h1>
+    <p class="text-muted text-break">{{ file.relative_path }} · Generación {{ file.discovery_generation }}</p>
+    {{ fields([('Estado', status_label), ('Tipo multimedia', file.media_type), ('Tamaño (bytes)', file.size_bytes)]) }}
+    {% if state == 'outdated' %}
+    <p class="alert alert-warning">La extracción guardada corresponde a una versión anterior. Los campos que aparecen pueden haber cambiado.</p>
+    {% endif %}
+    {% if metadata %}
+        {% set payload = metadata.payload or {} %}
+        {% if metadata.error_code %}
+        <p class="alert alert-warning">Incidencia de extracción <code>{{ metadata.error_code }}</code></p>
+        {% endif %}
+        <h2 class="h5">Extracción</h2>
+        {{ fields([
+            ('Formato', metadata.file_type), ('ExifTool', metadata.exiftool_version),
+            ('Perfil', metadata.profile_version),
+            ('Fecha de extracción (UTC)', metadata.processed_at),
+            ('Advertencias', payload.get('warning_count', 0))
+        ]) }}
+        {% if payload.get('truncated') %}
+        <p class="small text-muted">Se alcanzó el límite de almacenamiento de algunas etiquetas.</p>
+        {% endif %}
+        {% if state in ('current', 'outdated') %}
+        <h2 class="h5">Captura</h2>
+        {{ fields([
+            ('Fecha de captura', metadata.captured_at), ('Procedencia', metadata.capture_source),
+            ('Desplazamiento', metadata.capture_offset), ('Equivalente UTC', metadata.captured_at_utc)
+        ]) }}
+        {% if metadata.captured_at and not metadata.capture_offset %}
+        <p class="small text-muted">La fecha guardada carece de zona horaria explícita.</p>
+        {% endif %}
+        {% if payload.get('date_candidates') %}
+        <details class="mb-3">
+            <summary>Fechas conservadas y procedencia</summary>
+            <ul class="mt-2">
+                {% for date in payload.get('date_candidates', []) %}
+                <li class="text-break">{{ date.source }} · {{ date.original }}
+                    {% if date.original_time %} {{ date.original_time }}{% endif %}
+                    {% if date.offset %} · {{ date.offset }}{% endif %}
+                </li>
+                {% endfor %}
+            </ul>
+        </details>
+        {% endif %}
+        <h2 class="h5">Imagen</h2>
+        {{ fields([
+            ('Marca', metadata.camera_make), ('Cámara', metadata.camera_model), ('Objetivo', metadata.lens_model),
+            ('Anchura (px)', metadata.width), ('Altura (px)', metadata.height), ('Orientación', metadata.orientation),
+            ('ISO', metadata.iso), ('Apertura', metadata.aperture),
+            ('Obturación (s)', metadata.exposure_seconds), ('Focal (mm)', metadata.focal_length_mm)
+        ]) }}
+        {% if file.media_type in ('video', 'audio') %}
+        <h2 class="h5">Vídeo y audio</h2>
+        {{ fields([
+            ('Duración (s)', metadata.duration_seconds), ('Fotogramas por segundo', metadata.frame_rate),
+            ('Rotación', metadata.rotation), ('Códec de vídeo', metadata.video_codec),
+            ('Códec de audio', metadata.audio_codec), ('Canales', metadata.audio_channels)
+        ]) }}
+        {% endif %}
+        {% if metadata.latitude is not none or metadata.longitude is not none or metadata.altitude_m is not none %}
+        <details>
+            <summary>Coordenadas GPS</summary>
+            <div class="mt-2">
+                {{ fields([('Latitud', metadata.latitude), ('Longitud', metadata.longitude), ('Altitud (m)', metadata.altitude_m)]) }}
+            </div>
+        </details>
+        {% endif %}
+        {% endif %}
+    {% endif %}
+</div>
+{% endblock %}

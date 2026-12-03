@@ -14,8 +14,6 @@ from datetime import datetime, timedelta
 from pathlib import Path, PureWindowsPath
 from typing import Callable, Dict, Iterable, Optional
 
-import rawpy
-from PIL import Image, UnidentifiedImageError
 from sqlalchemy import and_, func, or_
 from sqlalchemy.exc import IntegrityError
 
@@ -26,6 +24,7 @@ from app.models.multimedia import (
     MultimediaDuplicateReview,
     MultimediaFile,
     MultimediaIndexJob,
+    MultimediaMetadata,
     MultimediaRoot,
 )
 from app.services.multimedia_operation_lock import (
@@ -48,11 +47,6 @@ logger = logging.getLogger(__name__)
 _worker_registry_lock = threading.Lock()
 _active_worker_ids = set()
 
-RAW_EXTENSIONS = {
-    '.3fr', '.arw', '.cr2', '.cr3', '.dcr', '.dng', '.erf', '.fff',
-    '.iiq', '.kdc', '.mef', '.mos', '.mrw', '.nef', '.nrw', '.orf',
-    '.pef', '.raf', '.raw', '.rw2', '.rwl', '.sr2', '.srf', '.x3f',
-}
 
 
 class FileChangedDuringIndexError(OSError):
@@ -113,7 +107,9 @@ def _stat_signature(stat_result) -> tuple:
 
 def calculate_sha256(
     file_path: Path,
-    heartbeat: Optional[Callable[[], None]] = None
+    heartbeat: Optional[Callable[[], None]] = None,
+    *,
+    expected_stat: Optional[os.stat_result] = None,
 ) -> str:
     """Hash a file in bounded blocks, optionally renewing the job lease."""
     digest = hashlib.sha256()
@@ -121,6 +117,13 @@ def calculate_sha256(
     bytes_read = 0
     with file_path.open('rb') as source:
         initial_stat = os.fstat(source.fileno())
+        if (
+            expected_stat is not None
+            and _stat_signature(initial_stat) != _stat_signature(expected_stat)
+        ):
+            raise FileChangedDuringIndexError(
+                'El archivo cambi? antes de calcular su hash.'
+            )
         while True:
             block = source.read(HASH_BLOCK_SIZE)
             if not block:
@@ -136,71 +139,11 @@ def calculate_sha256(
         _stat_signature(initial_stat) != _stat_signature(final_stat)
         or _stat_signature(final_stat) != _stat_signature(path_stat)
         or bytes_read != initial_stat.st_size
-        or bytes_read != final_stat.st_size
     ):
         raise FileChangedDuringIndexError(
             'El archivo cambió o fue sustituido mientras se calculaba su hash.'
         )
     return digest.hexdigest()
-
-
-def _capture_time(exif: Optional[dict]) -> Optional[datetime]:
-    if not exif:
-        return None
-    for key in ('DateTimeOriginal', 'DateTimeDigitized', 'DateTime'):
-        value = exif.get(key)
-        if not value:
-            continue
-        try:
-            return datetime.strptime(str(value), '%Y:%m:%d %H:%M:%S')
-        except ValueError:
-            continue
-    return None
-
-
-def _extract_image_metadata(file_path: Path) -> Dict[str, object]:
-    """Return available image metadata without making it a registration requirement."""
-    extension = file_path.suffix.lower()
-    try:
-        if extension in RAW_EXTENSIONS:
-            with rawpy.imread(str(file_path)) as raw_image:
-                raw_metadata = getattr(raw_image, 'metadata', None)
-                sizes = raw_image.sizes
-                captured_at = getattr(raw_metadata, 'timestamp', None)
-                if isinstance(captured_at, (int, float)):
-                    captured_at = datetime.fromtimestamp(captured_at)
-                if not isinstance(captured_at, datetime):
-                    captured_at = None
-                return {
-                    'width': getattr(sizes, 'width', None),
-                    'height': getattr(sizes, 'height', None),
-                    'format': extension.lstrip('.').upper(),
-                    'captured_at': captured_at,
-                    'camera_make': getattr(raw_metadata, 'make', None),
-                    'camera_model': getattr(raw_metadata, 'model', None),
-                }
-
-        image_info, exif, _ = read_image_metadata(file_path)
-        if not image_info:
-            return {}
-        return {
-            'width': image_info.get('width'),
-            'height': image_info.get('height'),
-            'format': image_info.get('format'),
-            'captured_at': _capture_time(exif),
-            'camera_make': (exif or {}).get('Make'),
-            'camera_model': (exif or {}).get('Model'),
-        }
-    except (
-        OSError,
-        ValueError,
-        TypeError,
-        UnidentifiedImageError,
-        Image.DecompressionBombError,
-        rawpy.LibRawError,
-    ) as exc:
-        logger.warning('No se pudieron extraer metadatos de %s: %s', file_path, exc)
-        return {}
 
 
 def _media_extensions() -> Dict[str, str]:
@@ -272,6 +215,7 @@ def _validate_discovery_manifest(
     discovery_folder_id: Optional[int],
     *,
     require_active: bool = True,
+    poll=None,
 ) -> dict:
     source_fields = (
         discovery_root_id,
@@ -342,6 +286,8 @@ def _validate_discovery_manifest(
         discovery_generation,
         folder_ids,
     ):
+        if poll and manifest_count % MANIFEST_QUERY_BATCH_SIZE == 0:
+            poll()
         folder = folder_by_id.get(record.folder_id)
         if folder is None:
             raise DiscoveryManifestError(
@@ -392,14 +338,15 @@ def _validate_discovery_manifest(
             if windows_path
             else os.path.basename(record.path)
         )
+        normalize_name = ntpath.normcase if windows_path else os.path.normcase
         expected_relative = _manifest_relative_path(
             record.path,
             source['root'].root_path,
         )
         if (
             _manifest_path(parent_path) != _manifest_path(folder.path)
-            or basename != record.filename
-            or record.relative_path.replace('\\', '/') != expected_relative
+            or normalize_name(basename) != normalize_name(record.filename)
+            or normalize_name(record.relative_path.replace('\\', '/')) != normalize_name(expected_relative)
             or PureWindowsPath(record.filename).suffix.lower()
             != record.extension.lower()
         ):
@@ -829,23 +776,7 @@ def _index_file(
         existing.error_message = None
         return 'skipped'
 
-    digest = calculate_sha256(file_path, heartbeat)
-    final_stat = file_path.stat()
-    if _stat_signature(final_stat) != _stat_signature(initial_stat):
-        raise FileChangedDuringIndexError(
-            'El archivo cambió mientras se calculaba su hash.'
-        )
-
-    metadata = (
-        _extract_image_metadata(file_path)
-        if media_type == 'image'
-        else {}
-    )
-    final_stat = file_path.stat()
-    if _stat_signature(final_stat) != _stat_signature(initial_stat):
-        raise FileChangedDuringIndexError(
-            'El archivo cambió mientras se extraían sus metadatos.'
-        )
+    digest = calculate_sha256(file_path, heartbeat, expected_stat=initial_stat)
 
     if existing is None:
         existing = MultimediaFile(
@@ -865,8 +796,8 @@ def _index_file(
         existing.id is not None
         and (
             existing.sha256 != digest
-            or existing.size_bytes != final_stat.st_size
-            or existing.mtime_ns != final_stat.st_mtime_ns
+            or existing.size_bytes != initial_stat.st_size
+            or existing.mtime_ns != initial_stat.st_mtime_ns
         )
     )
     if identity_changed:
@@ -881,15 +812,21 @@ def _index_file(
         existing.visual_analyzed_at = None
         existing.visual_signature = None
         existing.visual_error = None
-    existing.size_bytes = final_stat.st_size
-    existing.mtime_ns = final_stat.st_mtime_ns
+    metadata_changed = or_(
+        MultimediaMetadata.size_bytes != initial_stat.st_size,
+        MultimediaMetadata.mtime_ns != initial_stat.st_mtime_ns,
+        and_(MultimediaMetadata.sha256.isnot(None), MultimediaMetadata.sha256 != digest),
+    )
+    if identity_changed and existing.sha256 and existing.sha256 != digest:
+        metadata_changed = True
+    MultimediaMetadata.query.filter(
+        MultimediaMetadata.path == canonical_path,
+        MultimediaMetadata.origin == 'embedded',
+        metadata_changed,
+    ).update({'status': 'outdated'}, synchronize_session=False)
+    existing.size_bytes = initial_stat.st_size
+    existing.mtime_ns = initial_stat.st_mtime_ns
     existing.sha256 = digest
-    existing.width = metadata.get('width')
-    existing.height = metadata.get('height')
-    existing.format = metadata.get('format')
-    existing.captured_at = metadata.get('captured_at')
-    existing.camera_make = metadata.get('camera_make')
-    existing.camera_model = metadata.get('camera_model')
     existing.indexed_at = now
     existing.last_seen_at = now
     existing.last_seen_token = scan_token

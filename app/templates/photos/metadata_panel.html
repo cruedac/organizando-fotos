@@ -1,0 +1,58 @@
+<section class="card mb-4" id="metadataPanel" aria-labelledby="metadataHeading"
+         data-overview-url="{{ url_for('photos.get_multimedia_metadata_overview') }}"
+         data-start-url="{{ url_for('photos.start_multimedia_metadata') }}"
+         data-job-url="{{ url_for('photos.get_multimedia_metadata_job', job_id=0) }}"
+         data-stop-url="{{ url_for('photos.stop_multimedia_metadata_job', job_id=0) }}"
+         data-resume-url="{{ url_for('photos.resume_multimedia_metadata_job', job_id=0) }}"
+         data-errors-url="{{ url_for('photos.get_multimedia_metadata_errors', job_id=0) }}"
+         data-detail-url="{{ url_for('photos.view_multimedia_file_metadata', file_id=0) }}">
+    <div class="card-header"><h2 class="h5 mb-0" id="metadataHeading">Metadatos multimedia</h2></div>
+    <div class="card-body">
+        <p class="text-muted mb-2" id="metadataSelection">Selecciona una carpeta en Análisis.</p>
+        <div id="metadataResults" hidden>
+            <p class="small text-muted">Datos del manifiesto guardado en SQLite. El contenido en disco puede haber cambiado.</p>
+            <dl class="row small" id="metadataCoverage"></dl>
+            <div class="form-check mb-2">
+                <input class="form-check-input" type="checkbox" id="metadataForce">
+                <label class="form-check-label" for="metadataForce">Forzar extracción</label>
+            </div>
+            <div class="d-flex flex-wrap gap-2 mb-2">
+                <button class="btn btn-primary" type="button" id="metadataStart" disabled>Extraer metadatos</button>
+                <button class="btn btn-outline-danger" type="button" id="metadataStop" disabled>Detener</button>
+                <button class="btn btn-outline-primary" type="button" id="metadataResume" disabled>Reanudar</button>
+                <button class="btn btn-outline-secondary" type="button" id="metadataErrors" disabled>Consultar errores</button>
+                <button class="btn btn-outline-secondary" type="button" id="metadataRefresh">Actualizar cobertura</button>
+            </div>
+            <p class="small text-warning mb-2" id="metadataBlocker" hidden></p>
+            <div id="metadataProgress" class="mb-3" hidden>
+                <p id="metadataJobStatus" class="fw-semibold mb-1"></p>
+                <div class="progress mb-2" id="metadataProgressBar" role="progressbar"
+                     aria-label="Progreso de metadatos" aria-valuemin="0" aria-valuemax="100">
+                    <div class="progress-bar" id="metadataProgressFill"></div>
+                </div>
+                <p id="metadataJobCounts" class="small mb-1"></p>
+                <p id="metadataJobDetails" class="small text-break mb-1"></p>
+            </div>
+            <div id="metadataErrorList" class="mb-3" hidden>
+                <ul class="mb-1" id="metadataErrorItems"></ul>
+                <button type="button" class="btn btn-sm btn-outline-secondary" id="metadataMoreErrors" hidden>Más errores</button>
+            </div>
+            <details>
+                <summary>Consultar metadatos por archivo</summary>
+                <div class="table-responsive mt-2">
+                    <table class="table table-sm">
+                        <thead><tr><th scope="col">Archivo</th><th scope="col">Estado</th></tr></thead>
+                        <tbody id="metadataFiles"></tbody>
+                    </table>
+                </div>
+                <div class="d-flex align-items-center gap-2">
+                    <button class="btn btn-sm btn-outline-secondary" type="button" id="metadataPrevious" disabled>Anterior</button>
+                    <span class="small" id="metadataPage"></span>
+                    <button class="btn btn-sm btn-outline-secondary" type="button" id="metadataNext" disabled>Siguiente</button>
+                </div>
+            </details>
+        </div>
+        <div class="alert alert-warning mt-2 mb-0" role="status" id="metadataConnection" hidden></div>
+        <div class="alert alert-warning mt-2 mb-0" role="alert" id="metadataActionError" hidden></div>
+    </div>
+</section>

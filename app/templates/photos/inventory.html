@@ -184,6 +184,8 @@
         </div>
     </section>
 
+    {% include 'photos/metadata_panel.html' %}
+
     <section class="card mb-4" aria-labelledby="jobsHeading">
         <div class="card-header d-flex justify-content-between align-items-center">
             <h2 class="h5 mb-0" id="jobsHeading">3. Trabajos e historial</h2>
@@ -293,6 +295,7 @@
 {% endblock %}
 
 {% block scripts %}
+<script src="{{ url_for('static', filename='js/multimedia_metadata.js') }}"></script>
 <script src="{{ url_for('static', filename='js/multimedia_inventory.js') }}"></script>
 <script src="{{ url_for('static', filename='js/multimedia_folder_discovery.js') }}"></script>
 {% endblock %}

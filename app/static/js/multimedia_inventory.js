@@ -20,6 +20,8 @@ document.addEventListener('DOMContentLoaded', function () {
     const sourceDetails = document.getElementById('analysisSourceDetails');
     const sourceEmpty = document.getElementById('analysisSourceEmpty');
     const errorBox = document.getElementById('dashboardError');
+    const metadata = initMultimediaMetadata(requestJson, displayStatus);
+    const savedScopeKey = 'multimedia-analysis-scope';
     let activeRoot = null;
     let activeSource = null;
     let analysisSources = [];
@@ -41,6 +43,7 @@ document.addEventListener('DOMContentLoaded', function () {
 
     async function requestJson(target, options) {
         let response;
+        let body;
         const controller = new AbortController();
         const requestOptions = Object.assign({}, options || {}, {
             signal: controller.signal
@@ -50,24 +53,25 @@ document.addEventListener('DOMContentLoaded', function () {
         }, 12000);
         try {
             response = await fetch(target, requestOptions);
+            body = await response.json();
         } catch (error) {
-            error.connectionLost = true;
+            if (!response || error.name === 'AbortError' || error instanceof TypeError) {
+                error.connectionLost = true;
+            } else {
+                error.responseReceived = true;
+                error.status = response.status;
+            }
             throw error;
         } finally {
             window.clearTimeout(timeout);
-        }
-        let body;
-        try {
-            body = await response.json();
-        } catch (error) {
-            error.responseReceived = true;
-            throw error;
         }
         if (!response.ok) {
             const error = new Error(
                 body.error || 'Flask respondió con HTTP ' + response.status + '.'
             );
             error.responseReceived = true;
+            error.status = response.status;
+            error.payload = body;
             throw error;
         }
         return body;
@@ -190,6 +194,15 @@ document.addEventListener('DOMContentLoaded', function () {
             name: source.label
         } : null;
         relativePathInput.value = source ? source.relative_path : '';
+        metadata.setSource(activeSource);
+        try {
+            if (source) window.sessionStorage.setItem(savedScopeKey, JSON.stringify({
+                root_id: source.root_id, relative_path: source.relative_path
+            }));
+            else window.sessionStorage.removeItem(savedScopeKey);
+        } catch (_) {
+            // Restricted browser sessions can use the selector without storage.
+        }
         page = 1;
         document.getElementById('startInventoryBtn').disabled = !source;
         document.getElementById('refreshResultsBtn').disabled = !source;
@@ -227,10 +240,15 @@ document.addEventListener('DOMContentLoaded', function () {
     }
 
     async function loadSources(preserveSelection) {
-        const previousFolderId = preserveSelection && activeSource
-            ? activeSource.folder_id
-            : null;
         const result = await requestJson(url.sources);
+        let previous = preserveSelection ? activeSource : null;
+        if (preserveSelection && !previous) {
+            try {
+                previous = JSON.parse(window.sessionStorage.getItem(savedScopeKey));
+            } catch (_) {
+                previous = null;
+            }
+        }
         analysisSources = result.sources;
         sourceSelector.replaceChildren();
         const placeholder = document.createElement('option');
@@ -250,7 +268,8 @@ document.addEventListener('DOMContentLoaded', function () {
         sourceSelector.disabled = !analysisSources.length;
         sourceEmpty.classList.toggle('d-none', analysisSources.length > 0);
         const selectedSource = analysisSources.find(function (source) {
-            return source.folder_id === previousFolderId;
+            return previous && source.root_id === previous.root_id &&
+                source.relative_path === previous.relative_path;
         }) || null;
         sourceSelector.value = selectedSource
             ? String(selectedSource.folder_id)
@@ -662,7 +681,7 @@ document.addEventListener('DOMContentLoaded', function () {
         refreshFiles().catch(function (error) { showError(error.message); });
     });
 
-    loadSources().catch(function (error) {
+    loadSources(true).catch(function (error) {
         sourceSelector.disabled = true;
         sourceEmpty.classList.remove('d-none');
         sourceEmpty.textContent = error.message;

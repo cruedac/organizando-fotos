@@ -28,6 +28,10 @@ MANIFEST
 
 #Bases de datos
 /data/*.db
+/data/*.db-journal
+/data/*.db-wal
+/data/*.db-shm
+/data/import_reports/*.json
 /data/*.bk
 /data/multimedia.kk
 /data/backup/
@@ -73,6 +77,10 @@ cover/
 
 # Django stuff:
 *.log
+/logs/multimedia-workers/
+/app/services/logs/multimedia-workers/
+/benchmark-3D.6.1-fuentes.zip
+/comparison.json
 local_settings.py
 db.sqlite3
 db.sqlite3-journal

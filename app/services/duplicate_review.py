@@ -17,8 +17,12 @@ from PIL import Image, ImageOps, UnidentifiedImageError
 from sqlalchemy import and_, case, func, or_
 
 from app import db
-from app.models.multimedia import MultimediaDuplicateReview, MultimediaFile
+from app.models.multimedia import (
+    MultimediaDiscoveredFile, MultimediaDuplicateReview, MultimediaFile,
+    MultimediaMetadata, MultimediaRoot,
+)
 from app.services.multimedia_indexer import valid_sha256_condition
+from app.services.multimedia_metadata import PROFILE_VERSION
 
 logger = logging.getLogger(__name__)
 _SHA256_RE = re.compile(r'^[0-9a-f]{64}$')
@@ -390,12 +394,44 @@ def get_duplicate_group_files(
     if root_filter is not None:
         query = query.filter(root_filter)
     total = query.count()
-    rows = query.order_by(
+    entry = MultimediaDiscoveredFile
+    metadata = MultimediaMetadata
+    # All three tables persist normalized paths. Keep the optional join one-to-one
+    # even when several active root manifests cover the same path.
+    manifest_conflict = db.session.query(entry.id).join(
+        MultimediaRoot,
+        and_(
+            MultimediaRoot.id == entry.root_id,
+            MultimediaRoot.active_generation == entry.discovery_generation,
+        ),
+    ).filter(
+        entry.path == MultimediaFile.path,
+        or_(
+            entry.stat_error.isnot(None),
+            entry.size_bytes.is_distinct_from(MultimediaFile.size_bytes),
+            entry.mtime_ns.is_distinct_from(MultimediaFile.mtime_ns),
+        ),
+    ).exists()
+    rows = query.add_columns(
+        metadata.width, metadata.height, metadata.captured_at,
+    ).outerjoin(
+        metadata,
+        and_(
+            metadata.path == MultimediaFile.path,
+            metadata.origin == 'embedded',
+            metadata.status == 'processed',
+            metadata.profile_version == PROFILE_VERSION,
+            metadata.size_bytes == MultimediaFile.size_bytes,
+            metadata.mtime_ns == MultimediaFile.mtime_ns,
+            or_(metadata.sha256.is_(None), metadata.sha256 == MultimediaFile.sha256),
+            ~manifest_conflict,
+        ),
+    ).order_by(
         MultimediaFile.path
     ).offset((page - 1) * per_page).limit(per_page).all()
 
     files = []
-    for record, decision, decision_updated_at in rows:
+    for record, decision, decision_updated_at, width, height, captured_at in rows:
         root, root_path = _root_for_path(record.path, roots)
         if roots and root is None:
             continue
@@ -414,9 +450,9 @@ def get_duplicate_group_files(
             'extension': record.extension,
             'media_type': record.media_type,
             'size_bytes': record.size_bytes,
-            'width': record.width,
-            'height': record.height,
-            'captured_at': record.captured_at.isoformat() if record.captured_at else None,
+            'width': width,
+            'height': height,
+            'captured_at': captured_at.isoformat() if captured_at else None,
             'modified_at': datetime.fromtimestamp(
                 record.mtime_ns / 1_000_000_000
             ).isoformat() if record.mtime_ns is not None else None,
