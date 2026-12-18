@@ -6,46 +6,40 @@ import logging
 import ntpath
 import os
 import re
-import threading
 import time
-import traceback
-import uuid
 from datetime import datetime, timedelta
 from pathlib import Path, PureWindowsPath
 from typing import Callable, Dict, Iterable, Optional
+from uuid import uuid4
 
-from sqlalchemy import and_, func, or_
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy import and_, case, func, or_, tuple_
 
 from app import db
 from app.models.database import FileType
 from app.models.multimedia import (
     MultimediaDiscoveredFile,
-    MultimediaDuplicateReview,
     MultimediaFile,
     MultimediaIndexJob,
     MultimediaMetadata,
-    MultimediaRoot,
 )
-from app.services.multimedia_operation_lock import (
-    acquire_operation_lock,
-    release_operation_lock,
+from app.services.multimedia_diagnostics import describe_error
+from app.services.multimedia_index_jobs import (
+    INDEX_LEASE, INDEX_RESUMABLE, begin_index_write,
+    create_index_job, finish_index_attempt, index_lock, index_worker_state,
+    recover_expired_index_jobs, resume_index_job, validate_index_scope,
 )
+from app.services.multimedia_worker_process import process_start_identity
 from app.services.multimedia_worker_activity import (
     get_worker_events,
     record_worker_event,
 )
-from app.services.media_metadata import read_image_metadata
 
 HASH_BLOCK_SIZE = 1024 * 1024
-LEASE_SECONDS = 300
 HEARTBEAT_INTERVAL = 30
 MANIFEST_QUERY_BATCH_SIZE = 200
 MANIFEST_FOLDER_BATCH_SIZE = 400
 _SHA256_RE = re.compile(r'^[0-9a-f]{64}$')
 logger = logging.getLogger(__name__)
-_worker_registry_lock = threading.Lock()
-_active_worker_ids = set()
 
 
 
@@ -201,6 +195,9 @@ def _iter_discovered_files(
             batch = query.order_by(
                 MultimediaDiscoveredFile.id
             ).limit(MANIFEST_QUERY_BATCH_SIZE).all()
+            for record in batch:
+                db.session.expunge(record)
+            db.session.rollback()
             if not batch:
                 break
             for record in batch:
@@ -434,17 +431,15 @@ def _job_payload(job: MultimediaIndexJob) -> dict:
     def serialize(value):
         return value.isoformat() if value else None
 
-    worker_alive = is_index_worker_active(job.id)
+    worker_alive = index_worker_state(job)
     display_status = job.status
-    if job.status == 'running' and not worker_alive:
-        display_status = 'worker_lost'
-    elif (
-        job.status == 'running'
-        and worker_alive
-        and job.checkpoint_at
-        and (datetime.utcnow() - job.checkpoint_at).total_seconds() >= 900
-    ):
-        display_status = 'stalled'
+    if job.status in ('running', 'stopping') or (job.status == 'pending' and job.worker_pid is not None):
+        if worker_alive is None:
+            display_status = 'identity_unverified'
+        elif not worker_alive:
+            display_status = 'worker_lost'
+        elif job.status == 'running' and job.lease_expires_at and job.lease_expires_at < datetime.utcnow():
+            display_status = 'stalled'
     elif job.status == 'interrupted':
         display_status = 'worker_lost'
     elif job.status == 'failed':
@@ -488,224 +483,14 @@ def _job_payload(job: MultimediaIndexJob) -> dict:
         'heartbeat_at': serialize(job.heartbeat_at),
         'checkpoint_at': serialize(job.checkpoint_at),
         'activity': activity,
-        'resumable': display_status in ('worker_lost', 'error'),
+        'resumable': job.status in INDEX_RESUMABLE,
+        'stoppable': job.status in ('pending', 'running'),
     }
 
 
 def get_index_job(job_id: int) -> Optional[dict]:
-    recover_expired_index_jobs()
-    job = MultimediaIndexJob.query.get(job_id)
-    if job is None:
-        return None
-    return _job_payload(job)
-
-
-def recover_expired_index_jobs() -> int:
-    """Release jobs whose in-process worker is no longer registered."""
-    now = datetime.utcnow()
-    query = MultimediaIndexJob.query.filter(
-        MultimediaIndexJob.status.in_(('pending', 'running')),
-    )
-    with _worker_registry_lock:
-        active_worker_ids = tuple(_active_worker_ids)
-    lost_jobs = [
-        job for job in query.all()
-        if job.id not in active_worker_ids
-        and not (
-            job.automatic_discovery_job_id is not None
-            and job.status == 'pending'
-            and job.lease_expires_at and job.lease_expires_at > now
-        )
-    ]
-    for job in lost_jobs:
-        release_operation_lock(job.scan_token)
-    if lost_jobs:
-        lost_ids = [job.id for job in lost_jobs]
-        recovered = MultimediaIndexJob.query.filter(
-            MultimediaIndexJob.id.in_(lost_ids),
-            MultimediaIndexJob.status.in_(('pending', 'running')),
-        ).update({
-            'status': 'interrupted',
-            'active_lock': None,
-            'lease_expires_at': None,
-            'worker_pid': None,
-            'phase': 'worker_lost',
-            'updated_at': now,
-        }, synchronize_session=False)
-    else:
-        recovered = 0
-    if lost_jobs:
-        db.session.commit()
-    else:
-        db.session.rollback()
-    for job in lost_jobs:
-        record_worker_event(
-            'inventory',
-            job.id,
-            'worker_lost',
-            'worker_lost',
-            message='No se encontró el worker registrado; progreso persistido conservado.',
-            worker_pid=job.worker_pid,
-        )
-    return recovered
-
-
-class IndexJobConflict(RuntimeError):
-    """An operation lock or an automatic request already exists."""
-
-
-def create_index_job(
-    root: Path,
-    force_rehash: bool = False,
-    operation_root: Optional[Path] = None,
-    *,
-    discovery_root_id: int,
-    discovery_generation: int,
-    discovery_folder_id: int,
-    automatic_discovery_job_id: Optional[int] = None,
-) -> MultimediaIndexJob:
-    _validate_discovery_manifest(
-        root,
-        discovery_root_id,
-        discovery_generation,
-        discovery_folder_id,
-    )
-    recover_expired_index_jobs()
-    canonical_root = normalize_path(root)
-    now = datetime.utcnow()
-    job = MultimediaIndexJob(
-        root_path=canonical_root,
-        active_lock='inventory',
-        status='pending',
-        scan_token=str(uuid.uuid4()),
-        force_rehash=force_rehash,
-        automatic_discovery_job_id=automatic_discovery_job_id,
-        discovery_root_id=discovery_root_id,
-        discovery_generation=discovery_generation,
-        discovery_folder_id=discovery_folder_id,
-        lease_expires_at=now + timedelta(seconds=LEASE_SECONDS),
-    )
-    db.session.add(job)
-    try:
-        db.session.flush()
-        acquire_operation_lock(
-            normalize_path(operation_root or root),
-            'inventory',
-            job.id,
-            job.scan_token,
-        )
-        if automatic_discovery_job_id is not None:
-            db.session.flush()
-            active_generation = db.session.query(MultimediaRoot.active_generation).filter_by(
-                id=discovery_root_id,
-            ).scalar()
-            if active_generation != discovery_generation:
-                db.session.rollback()
-                raise DiscoveryManifestError('La generación del descubrimiento ya no está activa.')
-        db.session.commit()
-    except IntegrityError:
-        db.session.rollback()
-        raise IndexJobConflict('Ya hay una operación activa para el inventario.')
-    return job
-
-
-def resume_index_job(
-    job_id: int,
-    operation_root: Optional[Path] = None,
-) -> Optional[MultimediaIndexJob]:
-    recover_expired_index_jobs()
-    with _worker_registry_lock:
-        if job_id in _active_worker_ids:
-            raise RuntimeError('El trabajador de esta indexación sigue activo.')
-    job = MultimediaIndexJob.query.get(job_id)
-    if job is None:
-        return None
-
-    _validate_discovery_manifest(
-        Path(job.root_path),
-        job.discovery_root_id,
-        job.discovery_generation,
-        job.discovery_folder_id,
-        require_active=False,
-    )
-
-    now = datetime.utcnow()
-    if job.status in ('pending', 'running') and job.lease_expires_at and job.lease_expires_at > now:
-        raise RuntimeError('La indexación sigue activa o está a punto de iniciarse.')
-    if job.status not in ('interrupted', 'failed', 'running', 'pending'):
-        raise RuntimeError('El trabajo no está disponible para reanudarse.')
-    root = Path(job.root_path)
-    try:
-        _validate_root(root)
-    except (OSError, ValueError):
-        raise RuntimeError('La carpeta que se estaba indexando no está disponible.')
-
-    previous_token = job.scan_token
-    job.status = 'pending'
-    job.active_lock = 'inventory'
-    job.scan_token = str(uuid.uuid4())
-    job.files_found = 0
-    job.files_processed = 0
-    job.files_skipped = 0
-    job.files_with_errors = 0
-    job.directories_scanned = 0
-    job.directories_with_errors = 0
-    job.last_path = None
-    job.error_message = None
-    job.lease_expires_at = now + timedelta(seconds=LEASE_SECONDS)
-    job.phase = 'waiting_for_worker'
-    job.current_item = None
-    job.worker_pid = None
-    job.heartbeat_at = now
-    job.started_at = None
-    job.finished_at = None
-    job.updated_at = now
-    try:
-        release_operation_lock(previous_token)
-        acquire_operation_lock(
-            normalize_path(operation_root or root),
-            'inventory',
-            job.id,
-            job.scan_token,
-        )
-        db.session.commit()
-        record_worker_event(
-            'inventory',
-            job.id,
-            'resumed',
-            'waiting_for_worker',
-            message='Se conserva el último checkpoint confirmado.',
-        )
-    except IntegrityError:
-        db.session.rollback()
-        raise IndexJobConflict('Ya hay una operación activa para el inventario.')
-    return job
-
-
-def _renew_lease(job_id: int, scan_token: str) -> None:
-    job = MultimediaIndexJob.query.filter_by(
-        id=job_id,
-        scan_token=scan_token,
-        status='running'
-    ).first()
-    if job is None:
-        raise WorkerLeaseLost('El trabajo fue reclamado por otro proceso.')
-    now = datetime.utcnow()
-    job.lease_expires_at = now + timedelta(seconds=LEASE_SECONDS)
-    job.heartbeat_at = now
-    db.session.commit()
-    record_worker_event(
-        'inventory',
-        job_id,
-        'heartbeat',
-        job.phase or 'working',
-        item=job.current_item,
-    )
-
-
-def is_index_worker_active(job_id: int) -> bool:
-    with _worker_registry_lock:
-        return job_id in _active_worker_ids
+    job = db.session.get(MultimediaIndexJob, job_id)
+    return _job_payload(job) if job is not None else None
 
 
 def _file_error_record(
@@ -739,6 +524,7 @@ def _index_file(
     heartbeat: Callable[[], None],
     verification_job_id: Optional[int] = None,
     manifest_record: Optional[MultimediaDiscoveredFile] = None,
+    before_write: Optional[Callable[[], None]] = None,
 ) -> str:
     """Hash a manifested file; size and mtime are change indicators, not proof."""
     canonical_path = normalize_path(file_path)
@@ -766,6 +552,8 @@ def _index_file(
         and isinstance(existing.sha256, str)
         and _SHA256_RE.fullmatch(existing.sha256)
     ):
+        if before_write is not None:
+            before_write()
         existing.folder_path = folder_path
         existing.filename = file_path.name
         existing.extension = file_path.suffix.lower()
@@ -776,7 +564,12 @@ def _index_file(
         existing.error_message = None
         return 'skipped'
 
+    if before_write is not None:
+        db.session.rollback()
     digest = calculate_sha256(file_path, heartbeat, expected_stat=initial_stat)
+    if before_write is not None:
+        before_write()
+        existing = MultimediaFile.query.filter_by(path=canonical_path).first()
 
     if existing is None:
         existing = MultimediaFile(
@@ -792,19 +585,11 @@ def _index_file(
     existing.filename = file_path.name
     existing.extension = file_path.suffix.lower()
     existing.media_type = media_type
-    identity_changed = (
-        existing.id is not None
-        and (
-            existing.sha256 != digest
-            or existing.size_bytes != initial_stat.st_size
-            or existing.mtime_ns != initial_stat.st_mtime_ns
-        )
-    )
+    # Reviews are bound to their digest. A different digest leaves the old
+    # decision inactive, without destroying it if the original returns.
+    identity_changed = existing.id is not None and existing.sha256 != digest
     if identity_changed:
         existing.last_verified_job_id = None
-        MultimediaDuplicateReview.query.filter_by(file_id=existing.id).delete(
-            synchronize_session=False
-        )
         existing.visual_phash = None
         existing.visual_dhash = None
         existing.visual_algorithm_version = None
@@ -812,6 +597,9 @@ def _index_file(
         existing.visual_analyzed_at = None
         existing.visual_signature = None
         existing.visual_error = None
+    elif existing.visual_status == 'indexed' and existing.visual_signature:
+        from app.services.visual_hashing import signature_token
+        existing.visual_signature = signature_token(initial_stat)
     metadata_changed = or_(
         MultimediaMetadata.size_bytes != initial_stat.st_size,
         MultimediaMetadata.mtime_ns != initial_stat.st_mtime_ns,
@@ -824,6 +612,18 @@ def _index_file(
         MultimediaMetadata.origin == 'embedded',
         metadata_changed,
     ).update({'status': 'outdated'}, synchronize_session=False)
+    if existing.id is not None and existing.status != 'indexed':
+        # Only a fresh digest can reactivate an archived EXIF result.
+        MultimediaMetadata.query.filter_by(
+            path=canonical_path, origin='embedded', status='outdated', sha256=digest,
+        ).filter(MultimediaMetadata.error_code.in_(
+            ('missing_processed', 'missing_no_metadata'),
+        )).update({
+            'status': case((MultimediaMetadata.error_code == 'missing_processed', 'processed'),
+                           else_='no_metadata'),
+            'size_bytes': initial_stat.st_size, 'mtime_ns': initial_stat.st_mtime_ns,
+            'error_code': None,
+        }, synchronize_session=False)
     existing.size_bytes = initial_stat.st_size
     existing.mtime_ns = initial_stat.st_mtime_ns
     existing.sha256 = digest
@@ -864,16 +664,6 @@ def _mark_missing(
                 query = query.filter(
                     MultimediaFile.extension.in_(extension_filter)
                 )
-            missing_ids = [
-                record_id
-                for (record_id,) in query.with_entities(MultimediaFile.id).all()
-            ]
-            for id_offset in range(0, len(missing_ids), 500):
-                MultimediaDuplicateReview.query.filter(
-                    MultimediaDuplicateReview.file_id.in_(
-                        missing_ids[id_offset:id_offset + 500]
-                    )
-                ).delete(synchronize_session=False)
             query.update(
                 {'status': 'missing', 'error_message': None},
                 synchronize_session=False
@@ -892,311 +682,268 @@ def _mark_missing(
     query = MultimediaFile.query.filter(in_root, unseen)
     if extension_filter is not None:
         query = query.filter(MultimediaFile.extension.in_(extension_filter))
-    missing_ids = [
-        record_id
-        for (record_id,) in query.with_entities(MultimediaFile.id).all()
-    ]
-    for offset in range(0, len(missing_ids), 500):
-        MultimediaDuplicateReview.query.filter(
-            MultimediaDuplicateReview.file_id.in_(
-                missing_ids[offset:offset + 500]
-            )
-        ).delete(synchronize_session=False)
     query.update(
         {'status': 'missing', 'error_message': None},
         synchronize_session=False
     )
 
 
-def run_index_job(app, job_id: int) -> None:
-    """Execute a durable inventory job in its own Flask application context."""
+class IndexStopRequested(Exception):
+    pass
+
+
+def _sha_entries(root_id, generation, folder_ids, extensions, cursor):
+    """Traverse the immutable manifest in (folder_id, id) order."""
+    entry = MultimediaDiscoveredFile
+    position = tuple_(entry.folder_id, entry.id)
+    folders = sorted(folder_ids)
+    for offset in range(0, len(folders), MANIFEST_FOLDER_BATCH_SIZE):
+        batch = folders[offset:offset + MANIFEST_FOLDER_BATCH_SIZE]
+        if batch[-1] < cursor[0]:
+            continue
+        while True:
+            rows = db.session.query(
+                entry.folder_id, entry.id, entry.path, entry.extension, entry.size_bytes, entry.mtime_ns,
+                MultimediaFile.id.label('cached_id'),
+            ).outerjoin(MultimediaFile, and_(
+                MultimediaFile.path == entry.path, MultimediaFile.status == 'indexed',
+                MultimediaFile.size_bytes == entry.size_bytes, MultimediaFile.mtime_ns == entry.mtime_ns,
+                MultimediaFile.media_type == entry.media_type, valid_sha256_condition(),
+            )).filter(
+                entry.root_id == root_id, entry.discovery_generation == generation,
+                entry.folder_id.in_(batch), entry.extension.in_(extensions), position > cursor,
+            ).order_by(entry.folder_id, entry.id).limit(MANIFEST_QUERY_BATCH_SIZE).all()
+            db.session.rollback()
+            if not rows:
+                break
+            yield from rows
+            cursor = rows[-1].folder_id, rows[-1].id
+
+
+def _sha_batches(entries, root, verification, poll):
+    """Keep contiguous cache hits together without advancing past an unconfirmed file."""
+    reused = []
+    for entry in entries:
+        if verification is None and entry.cached_id is not None:
+            poll()
+            path = Path(entry.path)
+            try:
+                _validate_manifest_file_path(path, root)
+                info = path.stat()
+            except OSError:
+                pass  # The single-file path records the error or retries the read.
+            else:
+                if (info.st_size, info.st_mtime_ns) == (entry.size_bytes, entry.mtime_ns):
+                    reused.append(entry)
+                    if len(reused) == MANIFEST_QUERY_BATCH_SIZE:
+                        yield reused[-1], reused
+                        reused = []
+                    continue
+        if reused:
+            yield reused[-1], reused
+            reused = []
+        yield entry, None
+    if reused:
+        yield reused[-1], reused
+
+
+def run_index_job(app, job_id: int, expected_token=None):
+    """Execute a verified attempt. A synchronous entry point is retained for fixtures."""
     with app.app_context():
-        now = datetime.utcnow()
-        claimed = MultimediaIndexJob.query.filter_by(
-            id=job_id,
-            status='pending'
-        ).update({
-            'status': 'running',
-            'started_at': now,
-            'updated_at': now,
-            'lease_expires_at': now + timedelta(seconds=LEASE_SECONDS),
-        }, synchronize_session=False)
-        db.session.commit()
-        if not claimed:
+        pid = os.getpid()
+        identity = process_start_identity(pid)
+        if identity is None:
             return
+        if expected_token is None:
+            if not app.testing:
+                raise RuntimeError('El SHA requiere un intento registrado.')
+            begin_index_write()
+            fixture = db.session.get(MultimediaIndexJob, job_id)
+            if fixture is None or fixture.status != 'pending' or fixture.worker_pid or index_lock(fixture) is None:
+                db.session.rollback()
+                return
+            expected_token = fixture.scan_token
+            fixture.worker_pid, fixture.worker_process_started_at = pid, identity
+            db.session.commit()
 
-        job = MultimediaIndexJob.query.get(job_id)
-        root = Path(job.root_path)
-        scan_token = job.scan_token
-        verification_job_id = job.id if job.force_rehash else None
-        job.worker_pid = os.getpid()
-        job.phase = 'preparing'
-        job.current_item = None
-        job.heartbeat_at = now
-        job.checkpoint_at = now
-        db.session.commit()
-        record_worker_event('inventory', job_id, 'started', 'preparing')
-        last_heartbeat = time.monotonic()
+        def owned(states=('running',), expected_cursor=None, *, write=True):
+            if write:
+                begin_index_write()
+            job = db.session.get(MultimediaIndexJob, job_id)
+            if (job is None or job.scan_token != expected_token or job.worker_pid != pid
+                    or job.worker_process_started_at != identity or index_lock(job) is None):
+                raise WorkerLeaseLost()
+            try:
+                validate_index_scope(job)
+            except DiscoveryManifestError as exc:
+                raise WorkerLeaseLost() from exc
+            if (job.status == 'stopping' or job.cancel_requested_at) and 'stopping' not in states:
+                raise IndexStopRequested()
+            if job.status not in states:
+                raise WorkerLeaseLost()
+            if expected_cursor is not None and (job.checkpoint_folder_id or 0, job.checkpoint_file_id or 0) != expected_cursor:
+                raise WorkerLeaseLost()
+            return job
 
-        def require_lease() -> MultimediaIndexJob:
-            current_job = MultimediaIndexJob.query.get(job_id)
-            if (
-                current_job is None
-                or current_job.status != 'running'
-                or current_job.scan_token != scan_token
-            ):
-                raise WorkerLeaseLost('El trabajo fue reclamado por otro proceso.')
-            return current_job
+        def heartbeat(job):
+            now = datetime.utcnow()
+            job.heartbeat_at = job.updated_at = now
+            job.lease_expires_at = now + INDEX_LEASE
 
-        def renew_if_needed(force: bool = False) -> None:
-            nonlocal last_heartbeat
-            if force or time.monotonic() - last_heartbeat >= HEARTBEAT_INTERVAL:
-                _renew_lease(job_id, scan_token)
-                last_heartbeat = time.monotonic()
+        last_poll = time.monotonic()
+
+        def poll():
+            nonlocal last_poll
+            if time.monotonic() - last_poll < 1:
+                return
+            try:
+                job = owned(write=False)
+                due = not job.heartbeat_at or datetime.utcnow() - job.heartbeat_at >= timedelta(
+                    seconds=HEARTBEAT_INTERVAL,
+                )
+            finally:
+                db.session.rollback()
+            if due:
+                job = owned()
+                heartbeat(job)
+                db.session.commit()
+            last_poll = time.monotonic()
 
         try:
-            current_job = require_lease()
-            manifest = _validate_discovery_manifest(
-                root,
-                current_job.discovery_root_id,
-                current_job.discovery_generation,
-                current_job.discovery_folder_id,
-                require_active=False,
-            )
+            job = owned(('pending',))
+            root = Path(job.root_path)
+            scope = job.discovery_root_id, job.discovery_generation, job.discovery_folder_id
+            if job.pass_token is None:
+                # Historical pending jobs had no separate traversal mark or durable cursor.
+                job.pass_token = str(uuid4())
+                job.checkpoint_folder_id = job.checkpoint_file_id = None
+                job.files_found = job.files_processed = job.files_skipped = job.files_with_errors = 0
+                job.last_path = None
+            pass_token = job.pass_token
+            verification = job.id if job.force_rehash else None
+            cursor = job.checkpoint_folder_id or 0, job.checkpoint_file_id or 0
+            job.status, job.phase = 'running', 'preparing'
+            job.started_at = datetime.utcnow()
+            heartbeat(job)
+            db.session.commit()
+            record_worker_event('inventory', job_id, 'started', 'preparing')
+
+            manifest = _validate_discovery_manifest(root, *scope, poll=poll)
+            db.session.rollback()
             _validate_root(root)
+            kinds = manifest['extension_types']
+            media_extensions = tuple(extension for extension, kind in kinds.items() if kind)
+            job = owned(expected_cursor=cursor)
+            if job.files_found not in (0, manifest['files_found']):
+                raise DiscoveryManifestError('El manifiesto SHA ha cambiado respecto al checkpoint.')
+            if cursor != (0, 0):
+                entry = db.session.get(MultimediaDiscoveredFile, cursor[1])
+                if (entry is None or entry.folder_id != cursor[0] or entry.folder_id not in manifest['folder_ids']
+                        or (entry.root_id, entry.discovery_generation) != scope[:2]
+                        or entry.extension not in media_extensions):
+                    raise DiscoveryManifestError('El checkpoint SHA no pertenece al manifiesto activo.')
+            job.files_found = manifest['files_found']
+            job.directories_scanned = len(manifest['folder_ids'])
+            job.phase = 'reading_manifest'
+            heartbeat(job)
+            db.session.commit()
+            record_worker_event('inventory', job_id, 'phase', 'reading_manifest')
+            # The validator's models may expire at a checkpoint. Do not retain them for writes.
             source = manifest['source']
-            extension_types = manifest['extension_types']
-            media_extensions = tuple(
-                extension for extension, media_type in extension_types.items()
-                if media_type
-            )
-            current_job.files_found = manifest['files_found']
-            current_job.files_processed = 0
-            current_job.files_skipped = 0
-            current_job.files_with_errors = 0
-            current_job.directories_scanned = len(source['folders'])
-            current_job.directories_with_errors = 0
-            current_job.last_path = None
-            current_job.phase = 'reading_manifest'
-            current_job.heartbeat_at = datetime.utcnow()
-            current_job.checkpoint_at = current_job.heartbeat_at
-            db.session.commit()
-            record_worker_event(
-                'inventory',
-                job_id,
-                'phase',
-                'reading_manifest',
-                message='Procesando el manifiesto del descubrimiento.',
-            )
+            confirmed_at = source['job'].finished_at
+            allowed_directories = tuple(source['paths'])
+            db.session.rollback()
 
-            for discovered_file in _iter_discovered_files(
-                current_job.discovery_root_id,
-                current_job.discovery_generation,
-                manifest['folder_ids'],
-                extensions=media_extensions,
-            ):
-                current_job = require_lease()
-                file_path = Path(discovered_file.path)
-                media_type = extension_types.get(
-                    discovered_file.extension.lower()
-                )
-                if not media_type:
-                    continue
-                current_job.current_item = normalize_path(file_path)
-                current_job.phase = 'indexing_file'
-                current_job.heartbeat_at = datetime.utcnow()
+            def begin_item_result():
+                return owned(expected_cursor=cursor)
+
+            entries = _sha_entries(*scope[:2], manifest['folder_ids'], media_extensions, cursor)
+            for entry, reused in _sha_batches(entries, root, verification, poll):
+                path = Path(entry.path)
+                kind = kinds[entry.extension]
+                job = owned(expected_cursor=cursor)
+                item_error = None
+                if reused:
+                    file = MultimediaFile
+                    cached = file.query.filter(
+                        file.id.in_([row.cached_id for row in reused]),
+                        file.status == 'indexed', valid_sha256_condition(),
+                    )
+                    expected = {(row.cached_id, row.path, row.size_bytes, row.mtime_ns) for row in reused}
+                    if set(cached.with_entities(file.id, file.path, file.size_bytes, file.mtime_ns)) != expected:
+                        raise DiscoveryManifestError('El inventario cambió al reutilizar los SHA-256.')
+                    cached.update({'last_seen_token': pass_token, 'last_seen_at': datetime.utcnow(),
+                                   'error_message': None}, synchronize_session=False)
+                    job.files_skipped += len(reused)
+                else:
+                    job.current_item, job.phase = entry.path, 'indexing_file'
+                    heartbeat(job)
+                    db.session.commit()
+                    try:
+                        _validate_manifest_file_path(path, root)
+                        result = _index_file(path, kind, pass_token, poll, verification, entry,
+                                             before_write=begin_item_result)
+                        job = db.session.get(MultimediaIndexJob, job_id)
+                        if result == 'skipped':
+                            job.files_skipped += 1
+                        else:
+                            job.files_processed += 1
+                    except OSError as exc:
+                        job = begin_item_result()
+                        _file_error_record(path, kind, pass_token, exc)
+                        job.files_with_errors += 1
+                        item_error = job.error_message = str(exc)[:4000]
+                cursor = entry.folder_id, entry.id
+                job.checkpoint_folder_id, job.checkpoint_file_id = cursor
+                job.last_path, job.current_item, job.phase = entry.path, None, 'checkpoint'
+                heartbeat(job)
+                job.checkpoint_at = job.heartbeat_at
+                confirmed = job.files_processed + job.files_skipped + job.files_with_errors
                 db.session.commit()
-                if current_job.files_found == 1 or current_job.files_found % 25 == 0:
-                    record_worker_event(
-                        'inventory',
-                        job_id,
-                        'item_started',
-                        'indexing_file',
-                        item=current_job.current_item,
-                    )
-                try:
-                    _validate_manifest_file_path(file_path, root)
-                    result = _index_file(
-                        file_path,
-                        media_type,
-                        scan_token,
-                        lambda: renew_if_needed(force=True),
-                        verification_job_id=verification_job_id,
-                        manifest_record=discovered_file,
-                    )
-                    if result == 'skipped':
-                        current_job.files_skipped += 1
-                    else:
-                        current_job.files_processed += 1
-                except FileNotFoundError as exc:
-                    require_lease()
-                    _file_error_record(file_path, media_type, scan_token, exc)
-                    current_job.files_with_errors += 1
-                    current_job.error_message = (
-                        'No se pudo acceder a un archivo del manifiesto: '
-                        + str(exc)
-                    )[:4000]
-                    app.logger.warning(
-                        'No se pudo acceder a un archivo del manifiesto %s: %s',
-                        file_path,
-                        exc,
-                    )
-                    record_worker_event(
-                        'inventory',
-                        job_id,
-                        'item_error',
-                        'indexing_file',
-                        item=normalize_path(file_path),
-                        message='Archivo no disponible: {}'.format(str(exc)[:900]),
-                    )
-                except PermissionError as exc:
-                    require_lease()
-                    _file_error_record(file_path, media_type, scan_token, exc)
-                    current_job.files_with_errors += 1
-                    current_job.error_message = (
-                        'No hay permisos para leer un archivo del manifiesto: '
-                        + str(exc)
-                    )[:4000]
-                    app.logger.warning(
-                        'No se pudo acceder al archivo %s: %s',
-                        file_path,
-                        exc,
-                    )
-                    record_worker_event(
-                        'inventory',
-                        job_id,
-                        'item_error',
-                        'indexing_file',
-                        item=normalize_path(file_path),
-                        message='Error de acceso: {}'.format(str(exc)[:900]),
-                    )
-                except OSError as exc:
-                    require_lease()
-                    _file_error_record(file_path, media_type, scan_token, exc)
-                    current_job.files_with_errors += 1
-                    current_job.error_message = (
-                        'No se pudo leer un archivo del manifiesto: ' + str(exc)
-                    )[:4000]
-                    app.logger.warning(
-                        'No se pudo leer el archivo %s: %s',
-                        file_path,
-                        exc,
-                    )
-                    record_worker_event(
-                        'inventory',
-                        job_id,
-                        'item_error',
-                        'indexing_file',
-                        item=normalize_path(file_path),
-                        message='Error de lectura o conectividad: {}'.format(
-                            str(exc)[:850]
-                        ),
-                    )
+                if item_error:
+                    record_worker_event('inventory', job_id, 'item_error', 'checkpoint',
+                                        item=entry.path, message=item_error[:900])
+                elif confirmed % 25 == 0:
+                    record_worker_event('inventory', job_id, 'checkpoint', 'checkpoint', item=entry.path)
 
-                current_job = require_lease()
-                current_job.last_path = normalize_path(file_path)
-                current_job.current_item = None
-                current_job.phase = 'checkpoint'
-                current_job.updated_at = datetime.utcnow()
-                current_job.heartbeat_at = current_job.updated_at
-                current_job.checkpoint_at = current_job.updated_at
-                current_job.lease_expires_at = (
-                    current_job.updated_at + timedelta(seconds=LEASE_SECONDS)
-                )
-                db.session.commit()
-                if current_job.files_found == 1 or current_job.files_found % 25 == 0:
-                    record_worker_event(
-                        'inventory',
-                        job_id,
-                        'checkpoint',
-                        'checkpoint',
-                        item=current_job.last_path,
-                        message='{} elementos revisados'.format(
-                            current_job.files_processed + current_job.files_skipped
-                        ),
-                    )
-                last_heartbeat = time.monotonic()
-
-            current_job = require_lease()
-            current_job.phase = 'finalizing'
-            current_job.current_item = None
-            current_job.heartbeat_at = datetime.utcnow()
-            db.session.commit()
-            record_worker_event('inventory', job_id, 'phase', 'finalizing')
-            if (
-                source['root'].active_generation == current_job.discovery_generation
-                and current_job.files_with_errors == 0
-                and current_job.files_processed + current_job.files_skipped
-                == current_job.files_found
-            ):
-                _mark_missing(
-                    current_job.root_path,
-                    scan_token,
-                    allowed_directories=source['paths'],
-                    allowed_extensions=media_extensions,
-                    confirmed_at=source['job'].finished_at,
-                )
-
-            current_job = require_lease()
-            has_errors = bool(
-                current_job.files_with_errors
-                or current_job.directories_with_errors
-            )
-            current_job.status = 'completed_with_errors' if has_errors else 'completed'
-            current_job.active_lock = None
-            current_job.lease_expires_at = None
-            current_job.finished_at = datetime.utcnow()
-            current_job.updated_at = current_job.finished_at
-            current_job.phase = 'completed'
-            current_job.current_item = None
-            current_job.checkpoint_at = current_job.finished_at
-            current_job.heartbeat_at = current_job.finished_at
-            current_job.worker_pid = None
-            release_operation_lock(scan_token)
+            job = owned(expected_cursor=cursor)
+            if job.files_processed + job.files_skipped + job.files_with_errors != job.files_found:
+                raise DiscoveryManifestError('El recorrido SHA quedó incompleto.')
+            if not job.files_with_errors:
+                _mark_missing(normalize_path(root), pass_token,
+                              allowed_directories=allowed_directories,
+                              allowed_extensions=media_extensions, confirmed_at=confirmed_at)
+            status = 'completed_with_errors' if job.files_with_errors else 'completed'
+            finish_index_attempt(job, status, 'completed', job.error_message)
             db.session.commit()
             record_worker_event('inventory', job_id, 'completed', 'completed')
-        except WorkerLeaseLost as exc:
+        except WorkerLeaseLost:
             db.session.rollback()
-            app.logger.info(
-                'Se detuvo el trabajador del inventario %s: %s',
-                job_id,
-                exc
-            )
-        except Exception as exc:
-            record_worker_event(
-                'inventory',
-                job_id,
-                'error',
-                'worker_exception',
-                message=traceback.format_exc()[-12000:],
-            )
-            db.session.rollback()
-            app.logger.exception('Error ejecutando el trabajo de inventario %s', job_id)
-            failed_job = MultimediaIndexJob.query.get(job_id)
-            if (
-                failed_job
-                and failed_job.status == 'running'
-                and failed_job.scan_token == scan_token
-            ):
-                failed_job.status = 'failed'
-                failed_job.active_lock = None
-                failed_job.lease_expires_at = None
-                failed_job.finished_at = datetime.utcnow()
-                failed_job.updated_at = failed_job.finished_at
-                failed_job.phase = 'failed'
-                failed_job.heartbeat_at = failed_job.finished_at
-                failed_job.worker_pid = None
-                failed_job.error_message = str(exc)[:4000]
-                release_operation_lock(scan_token)
+        except IndexStopRequested:
+            try:
+                job = owned(('stopping',))
+                finish_index_attempt(job, 'stopped', 'stopped')
                 db.session.commit()
-                record_worker_event(
-                    'inventory',
-                    job_id,
-                    'error',
-                    failed_job.phase,
-                    item=failed_job.current_item,
-                    message=failed_job.error_message,
-                )
+                record_worker_event('inventory', job_id, 'stopped', 'stopped')
+            except WorkerLeaseLost:
+                db.session.rollback()
+        except Exception as exc:
+            db.session.rollback()
+            try:
+                job = owned(('running', 'stopping'))
+                stopped = job.status == 'stopping'
+                error = describe_error(exc, job.phase)
+                message = f"{error['exception']}: {error['message']}"
+                if error['sqlite_name']:
+                    message += f" ({error['sqlite_name']})"
+                finish_index_attempt(job, 'stopped' if stopped else 'failed',
+                                     'stopped' if stopped else 'worker_exception',
+                                     None if stopped else message)
+                db.session.commit()
+                if not stopped:
+                    record_worker_event('inventory', job_id, 'error', error['phase'], message=message)
+            except WorkerLeaseLost:
+                db.session.rollback()
 
 
 def get_duplicate_groups(
@@ -1265,32 +1012,3 @@ def get_duplicate_groups(
             } for file in files]
         })
     return results
-
-
-def start_index_thread(app, job_id: int) -> None:
-    with _worker_registry_lock:
-        if job_id in _active_worker_ids:
-            return
-        _active_worker_ids.add(job_id)
-
-    def run_registered_worker():
-        try:
-            run_index_job(app, job_id)
-        finally:
-            with _worker_registry_lock:
-                _active_worker_ids.discard(job_id)
-        from app.services.multimedia_automatic_sha import recover_automatic_sha
-        with app.app_context():
-            recover_automatic_sha(app)
-
-    worker = threading.Thread(
-        target=run_registered_worker,
-        name='multimedia-index-{}'.format(job_id),
-        daemon=True
-    )
-    try:
-        worker.start()
-    except Exception:
-        with _worker_registry_lock:
-            _active_worker_ids.discard(job_id)
-        raise

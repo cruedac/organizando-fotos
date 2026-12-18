@@ -1,6 +1,7 @@
-from flask import Blueprint, render_template, request, redirect, url_for, flash, jsonify, send_file, current_app
-from sqlalchemy import func, text
+from flask import Blueprint, render_template, request, redirect, url_for, flash, jsonify, send_file, current_app, abort
+from sqlalchemy import MetaData, Table, func, select, text
 from sqlalchemy.exc import SQLAlchemyError
+from app.routes.table_pagination import PAGE_SIZE, record_page
 from app.models.database import (
     db,
     FileType,
@@ -14,7 +15,13 @@ from app.services.media_metadata import format_size
 from app.services.file_type_cache import clear_extensions_cache
 from app.services.support_type_cache import clear_support_types_cache
 from app.models.movie import Movie
-from app.models.multimedia import METADATA_TABLES
+from app.models.multimedia import (
+    METADATA_TABLES,
+    MultimediaIndexJob,
+    MultimediaMetadataJob,
+    MultimediaOperationLock,
+    MultimediaVisualJob,
+)
 from sqlalchemy import inspect
 from pathlib import Path
 import shutil
@@ -30,6 +37,17 @@ import json
 import traceback
 
 bp = Blueprint('maintenance', __name__, url_prefix='/maintenance')
+
+_MULTIMEDIA_INVENTORY_TABLES = (
+    'multimedia_metadata_checkpoint',
+    'multimedia_metadata',
+    'multimedia_metadata_job',
+    'multimedia_duplicate_review',
+    'multimedia_file',
+    'multimedia_visual_job',
+    'multimedia_index_job',
+    'multimedia_operation_lock',
+)
 
 
 def _get_database_info():
@@ -74,18 +92,6 @@ def _resolve_table_actions(table_name: str) -> dict:
             'url': url_for('maintenance.view_table', table_name=table_name),
             'can_drop': False, 'is_system': True,
         }
-
-    system_tables = {'sqlite_sequence', 'dynamic_table', 'table_field'}
-
-    if table_name in system_tables:
-        return {
-            'has_action': True,
-            'label': 'Ver',
-            'url': url_for('maintenance.view_table', table_name=table_name),
-            'can_drop': False,
-            'is_system': True
-        }
-
     operational = {
         'movies': 'videos.manage',
         'tipo_soporte': 'maintenance.support_types',
@@ -111,7 +117,98 @@ def _resolve_table_actions(table_name: str) -> dict:
             'is_system': False
         }
 
-    return {'has_action': False, 'label': None, 'url': None, 'can_drop': True, 'is_system': False}
+    system_tables = {
+        'sqlite_sequence',
+        'dynamic_table',
+        'table_field',
+        'multimedia_file',
+        'multimedia_duplicate_review',
+        'multimedia_index_job',
+        'multimedia_visual_job',
+        'multimedia_operation_lock',
+    }
+    return {
+        'has_action': True,
+        'label': 'Operar',
+        'url': url_for('maintenance.operate_table', table_name=table_name),
+        'can_drop': False if table_name in system_tables else True,
+        'is_system': table_name in system_tables,
+    }
+
+
+_READ_ONLY_TABLES = {
+    'sqlite_sequence',
+    'dynamic_table',
+    'table_field',
+    'multimedia_file',
+    'multimedia_duplicate_review',
+    'multimedia_index_job',
+    'multimedia_visual_job',
+    'multimedia_operation_lock',
+}
+
+
+def _get_maintenance_table(table_name: str):
+    inspector = inspect(db.engine)
+    if table_name not in inspector.get_table_names():
+        return None
+    return Table(table_name, MetaData(), autoload_with=db.engine)
+
+
+def _table_mutation_allowed(table_name: str, table) -> bool:
+    return (
+        table_name.casefold() not in (_READ_ONLY_TABLES | METADATA_TABLES)
+        and not table_name.startswith('sqlite_')
+        and len(table.primary_key.columns) == 1
+    )
+
+
+def _record_form_fields(table, record=None):
+    fields = []
+    for column in table.columns:
+        if column.primary_key or column.autoincrement is True:
+            continue
+        try:
+            python_type = column.type.python_type
+        except (AttributeError, NotImplementedError):
+            python_type = str
+        if python_type is bytes:
+            continue
+        value = record[column.name] if record is not None else None
+        if isinstance(value, (datetime.date, datetime.datetime)):
+            value = value.isoformat()
+        fields.append({
+            'name': column.name,
+            'type': python_type.__name__,
+            'value': '' if value is None else str(value),
+            'required': not column.nullable and column.default is None
+                        and column.server_default is None,
+        })
+    return fields
+
+
+def _parse_maintenance_value(field, raw_value):
+    if raw_value == '':
+        if field['required']:
+            raise ValueError('El campo "{}" es obligatorio.'.format(field['name']))
+        return None
+    value_type = field['type']
+    try:
+        if value_type == 'int':
+            return int(raw_value)
+        if value_type == 'float':
+            return float(raw_value)
+        if value_type == 'bool':
+            return raw_value.lower() in ('1', 'true', 'yes', 'on')
+        if value_type == 'date':
+            return datetime.date.fromisoformat(raw_value)
+        if value_type == 'datetime':
+            return datetime.datetime.fromisoformat(raw_value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError('El campo "{}" no tiene un valor válido.'.format(
+            field['name']
+        )) from exc
+    return raw_value
 
 
 def _serialize_sql_value(value) -> str:
@@ -471,19 +568,326 @@ def stats_json():
 @bp.route('/table/<string:table_name>')
 def view_table(table_name: str):
     """Muestra el contenido de una tabla sin capacidad de edición."""
-    engine = db.engine
-    inspector = inspect(engine)
-    if table_name not in inspector.get_table_names():
+    table = _get_maintenance_table(table_name)
+    if table is None:
         flash(f'La tabla "{table_name}" no existe.', 'error')
         return redirect(url_for('maintenance.index'))
 
-    with engine.connect() as conn:
-        columns = [col['name'] for col in inspector.get_columns(table_name)]
-        result = conn.execute(text(f'SELECT * FROM "{table_name}" LIMIT 500'))
-        rows = result.fetchall()
+    page, offset = record_page()
+    statement = select(table).order_by(*table.primary_key.columns)
+    rows = db.session.execute(statement.limit(PAGE_SIZE + 1).offset(offset)).all()
 
     actions = _resolve_table_actions(table_name)
-    return render_template('maintenance/table_view.html', table_name=table_name, columns=columns, rows=rows, can_drop=actions['can_drop'])
+    return render_template(
+        'maintenance/table_view.html', table_name=table_name,
+        columns=table.columns.keys(), rows=rows[:PAGE_SIZE], can_drop=actions['can_drop'],
+        page=page, has_next=len(rows) > PAGE_SIZE,
+    )
+
+
+@bp.route('/table/<string:table_name>/operate')
+def operate_table(table_name: str):
+    """List a table's records and expose safe CRUD actions when possible."""
+    table = _get_maintenance_table(table_name)
+    if table is None:
+        abort(404)
+
+    page, offset = record_page()
+    statement = select(table).order_by(*(key.desc() for key in table.primary_key.columns))
+    statement = statement.limit(PAGE_SIZE).offset(offset)
+    rows = db.session.execute(statement).mappings().all()
+    total = db.session.execute(
+        select(func.count()).select_from(table)
+    ).scalar() or 0
+    can_mutate = _table_mutation_allowed(table_name, table)
+    return render_template(
+        'maintenance/table_records.html',
+        table_name=table_name,
+        columns=list(table.columns),
+        primary_key_name=(
+            list(table.primary_key.columns)[0].name
+            if len(table.primary_key.columns) == 1
+            else None
+        ),
+        rows=rows,
+        page=page,
+        has_next=page * PAGE_SIZE < total,
+        total=total,
+        can_mutate=can_mutate,
+        can_reset_multimedia_inventory=table_name in _MULTIMEDIA_INVENTORY_TABLES,
+        read_only_reason=(
+            'Esta tabla está protegida porque contiene metadatos o estado interno.'
+            if table_name in _READ_ONLY_TABLES
+            else 'La tabla no tiene una clave primaria simple para identificar sus registros.'
+            if not can_mutate
+            else None
+        ),
+    )
+
+
+@bp.route('/multimedia-inventory/reset', methods=['POST'])
+def reset_multimedia_inventory():
+    """Delete inventory and analysis data without dropping its tables."""
+    if request.form.get('confirmation') != 'REINICIAR INVENTARIO':
+        flash('Escribe REINICIAR INVENTARIO para confirmar el vaciado.', 'error')
+        return redirect(url_for(
+            'maintenance.operate_table',
+            table_name='multimedia_file',
+        ))
+
+    try:
+        from app.services.multimedia_indexer import recover_expired_index_jobs
+        from app.services.visual_indexer import recover_expired_visual_jobs
+
+        recover_expired_index_jobs()
+        recover_expired_visual_jobs()
+
+        active_inventory_job = MultimediaIndexJob.query.filter(
+            MultimediaIndexJob.status.in_(('pending', 'running'))
+        ).first()
+        active_visual_job = MultimediaVisualJob.query.filter(
+            MultimediaVisualJob.status.in_(('pending', 'running'))
+        ).first()
+        active_metadata_job = MultimediaMetadataJob.query.filter(
+            MultimediaMetadataJob.status.in_(('pending', 'running', 'stopping'))
+        ).first()
+        active_operation = MultimediaOperationLock.query.first()
+        if active_inventory_job or active_visual_job or active_metadata_job or active_operation:
+            flash(
+                'No se puede vaciar el inventario mientras haya trabajos activos. '
+                'Espera a que finalicen o se interrumpan y vuelve a intentarlo.',
+                'error',
+            )
+            return redirect(url_for(
+                'maintenance.operate_table',
+                table_name='multimedia_file',
+            ))
+
+        inspector = inspect(db.engine)
+        existing_tables = set(inspector.get_table_names())
+        deleted_counts = {}
+        metadata = MetaData()
+        with db.engine.begin() as connection:
+            connection.exec_driver_sql('BEGIN IMMEDIATE')
+            job_tables = ('multimedia_index_job', 'multimedia_visual_job',
+                          'multimedia_metadata_job', 'multimedia_discovery_job')
+            has_active_work = any(connection.exec_driver_sql(
+                f"SELECT 1 FROM {table} WHERE status IN ('pending', 'running', 'stopping') LIMIT 1"
+            ).first() for table in job_tables if table in existing_tables)
+            has_lock = connection.exec_driver_sql('SELECT 1 FROM multimedia_operation_lock LIMIT 1').first()
+            if has_active_work or has_lock:
+                flash('No se puede vaciar: hay un trabajo multimedia activo o un bloqueo pendiente.', 'error')
+                return redirect(url_for('maintenance.operate_table', table_name='multimedia_file'))
+            if ('multimedia_duplicate_review' in existing_tables and connection.exec_driver_sql(
+                'SELECT 1 FROM multimedia_duplicate_review LIMIT 1'
+            ).first()):
+                flash('Se conserva el inventario porque contiene decisiones de revisión de duplicados.', 'error')
+                return redirect(url_for('maintenance.operate_table', table_name='multimedia_file'))
+            for table_name in _MULTIMEDIA_INVENTORY_TABLES:
+                if table_name not in existing_tables:
+                    continue
+                table = Table(
+                    table_name,
+                    metadata,
+                    autoload_with=connection,
+                )
+                result = connection.execute(table.delete())
+                deleted_counts[table_name] = max(result.rowcount or 0, 0)
+
+        deleted_total = sum(deleted_counts.values())
+        flash(
+            'Inventario multimedia reiniciado: {} registros eliminados. '
+            'Las tablas y los archivos originales se conservaron.'.format(
+                deleted_total
+            ),
+            'success',
+        )
+    except SQLAlchemyError as exc:
+        db.session.rollback()
+        current_app.logger.exception('No se pudo reiniciar el inventario multimedia')
+        flash('No se pudo reiniciar el inventario: {}'.format(exc), 'error')
+
+    return redirect(url_for(
+        'maintenance.operate_table',
+        table_name='multimedia_file',
+    ))
+
+
+@bp.route('/table/<string:table_name>/records/new', methods=['GET', 'POST'])
+def add_table_record(table_name: str):
+    table = _get_maintenance_table(table_name)
+    if table is None:
+        abort(404)
+    if not _table_mutation_allowed(table_name, table):
+        flash('Esta tabla no permite mantenimiento directo de registros.', 'warning')
+        return redirect(url_for('maintenance.operate_table', table_name=table_name))
+
+    fields = _record_form_fields(table)
+    errors = []
+    values = {field['name']: '' for field in fields}
+    if request.method == 'POST':
+        values = {
+            field['name']: request.form.get(
+                field['name'],
+                'false' if field['type'] == 'bool' else '',
+            )
+            for field in fields
+        }
+        try:
+            payload = {
+                field['name']: _parse_maintenance_value(
+                    field,
+                    values[field['name']],
+                )
+                for field in fields
+                if values[field['name']] != ''
+            }
+        except ValueError as exc:
+            errors.append(str(exc))
+        if not errors:
+            try:
+                db.session.execute(table.insert().values(**payload))
+                db.session.commit()
+                flash('Registro creado correctamente.', 'success')
+                return redirect(url_for(
+                    'maintenance.operate_table',
+                    table_name=table_name,
+                ))
+            except SQLAlchemyError as exc:
+                db.session.rollback()
+                current_app.logger.exception(
+                    'No se pudo crear un registro de %s',
+                    table_name,
+                )
+                errors.append('No se pudo crear el registro: {}'.format(exc))
+
+    return render_template(
+        'maintenance/table_record_form.html',
+        table_name=table_name,
+        fields=fields,
+        values=values,
+        errors=errors,
+        mode='create',
+    )
+
+
+@bp.route(
+    '/table/<string:table_name>/records/<string:record_id>/edit',
+    methods=['GET', 'POST'],
+)
+def edit_table_record(table_name: str, record_id: str):
+    table = _get_maintenance_table(table_name)
+    if table is None:
+        abort(404)
+    if not _table_mutation_allowed(table_name, table):
+        flash('Esta tabla no permite mantenimiento directo de registros.', 'warning')
+        return redirect(url_for('maintenance.operate_table', table_name=table_name))
+
+    primary_key = list(table.primary_key.columns)[0]
+    try:
+        key_value = _parse_maintenance_value({
+            'name': primary_key.name,
+            'type': primary_key.type.python_type.__name__,
+            'required': True,
+        }, record_id)
+    except (AttributeError, NotImplementedError, ValueError):
+        abort(404)
+
+    key_condition = primary_key == key_value
+    record = db.session.execute(
+        select(table).where(key_condition)
+    ).mappings().first()
+    if record is None:
+        abort(404)
+
+    fields = _record_form_fields(table, record)
+    values = {field['name']: field['value'] for field in fields}
+    errors = []
+    if request.method == 'POST':
+        values = {
+            field['name']: request.form.get(
+                field['name'],
+                'false' if field['type'] == 'bool' else '',
+            )
+            for field in fields
+        }
+        try:
+            payload = {
+                field['name']: _parse_maintenance_value(
+                    field,
+                    values[field['name']],
+                )
+                for field in fields
+            }
+        except ValueError as exc:
+            errors.append(str(exc))
+        if not errors:
+            try:
+                db.session.execute(
+                    table.update().where(key_condition).values(**payload)
+                )
+                db.session.commit()
+                flash('Registro actualizado correctamente.', 'success')
+                return redirect(url_for(
+                    'maintenance.operate_table',
+                    table_name=table_name,
+                ))
+            except SQLAlchemyError as exc:
+                db.session.rollback()
+                current_app.logger.exception(
+                    'No se pudo actualizar un registro de %s',
+                    table_name,
+                )
+                errors.append('No se pudo actualizar el registro: {}'.format(exc))
+
+    return render_template(
+        'maintenance/table_record_form.html',
+        table_name=table_name,
+        fields=fields,
+        values=values,
+        errors=errors,
+        mode='edit',
+        record_id=record_id,
+    )
+
+
+@bp.route(
+    '/table/<string:table_name>/records/<string:record_id>/delete',
+    methods=['POST'],
+)
+def delete_table_record(table_name: str, record_id: str):
+    table = _get_maintenance_table(table_name)
+    if table is None:
+        abort(404)
+    if not _table_mutation_allowed(table_name, table):
+        flash('Esta tabla no permite mantenimiento directo de registros.', 'warning')
+        return redirect(url_for('maintenance.operate_table', table_name=table_name))
+
+    primary_key = list(table.primary_key.columns)[0]
+    try:
+        key_value = _parse_maintenance_value({
+            'name': primary_key.name,
+            'type': primary_key.type.python_type.__name__,
+            'required': True,
+        }, record_id)
+    except (AttributeError, NotImplementedError, ValueError):
+        abort(404)
+    try:
+        result = db.session.execute(
+            table.delete().where(primary_key == key_value)
+        )
+        if not result.rowcount:
+            abort(404)
+        db.session.commit()
+        flash('Registro eliminado correctamente.', 'success')
+    except SQLAlchemyError as exc:
+        db.session.rollback()
+        current_app.logger.exception(
+            'No se pudo eliminar un registro de %s',
+            table_name,
+        )
+        flash('No se pudo eliminar el registro: {}'.format(exc), 'error')
+    return redirect(url_for('maintenance.operate_table', table_name=table_name))
 
 
 @bp.route('/backup', methods=['POST'])

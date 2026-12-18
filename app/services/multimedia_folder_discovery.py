@@ -4,7 +4,6 @@ from __future__ import annotations
 import ntpath
 import os
 import re
-import sqlite3
 import subprocess
 import threading
 import time
@@ -13,7 +12,8 @@ import uuid
 from datetime import datetime, timedelta
 from pathlib import Path
 
-from sqlalchemy import func
+from sqlalchemy import case, func
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.exc import IntegrityError, OperationalError
 
 from app import db
@@ -21,7 +21,6 @@ from app.models.database import FileType
 from app.models.multimedia import (
     MultimediaDiscoveryJob,
     MultimediaDiscoveredFile,
-    MultimediaDuplicateReview,
     MultimediaFile,
     MultimediaMetadata,
     MultimediaMetadataJob,
@@ -57,8 +56,7 @@ from app.services.multimedia_worker_process import (
 )
 
 DISCOVERY_LEASE_SECONDS = 300
-DISCOVERY_HEARTBEAT_ENTRIES = 100
-DISCOVERY_FILE_BATCH_SIZE = 100
+DISCOVERY_FILE_BATCH_SIZE = 500
 DISCOVERY_DB_LOCK_RETRIES = 2
 DISCOVERY_DELETE_BATCH_SIZE = 500
 RESUMABLE_DISCOVERY_STATUSES = (
@@ -694,64 +692,40 @@ def _normalize_discovered_path(path: str) -> str:
     return os.path.normcase(os.path.normpath(path))
 
 
-def _relative_discovered_path(path: str, root_path: str) -> str:
-    if ntpath.isabs(path) and not os.path.isabs(path):
-        return ntpath.relpath(path, root_path).replace('\\', '/')
-    return os.path.relpath(path, root_path).replace(os.sep, '/')
-
-
 def _stat_discovered_file(entry):
     return entry.stat(follow_symlinks=False)
 
 
-def _is_sqlite_locked_error(error: OperationalError) -> bool:
-    original = getattr(error, 'orig', None)
-    return (
-        isinstance(original, sqlite3.OperationalError)
-        and 'locked' in str(original).casefold()
-    )
+def _write_manifest_rows(records):
+    """Write a batch in the caller's transaction, including retries of the same paths."""
+    statement = sqlite_insert(MultimediaDiscoveredFile.__table__)
+    updates = {key: statement.excluded[key] for key in records[0]
+               if key not in ('root_id', 'discovery_generation', 'path')}
+    updates['updated_at'] = datetime.utcnow()
+    db.session.execute(statement.on_conflict_do_update(
+        index_elements=['root_id', 'discovery_generation', 'path'], set_=updates,
+    ), records)
 
 
 def _persist_discovered_file_batch(
     records: list,
     job_id: int,
     scan_token: str,
-    root_id: int,
-    generation: int,
-    folder_id: int,
 ) -> None:
     if not records:
         return
 
-    paths = [record['path'] for record in records]
+    from app.sqlite_runtime import sqlite_contention
+
     for retry in range(DISCOVERY_DB_LOCK_RETRIES):
         try:
-            existing_records = MultimediaDiscoveredFile.query.filter_by(
-                root_id=root_id,
-                discovery_generation=generation,
-            ).filter(
-                MultimediaDiscoveredFile.path.in_(paths)
-            ).all()
-            existing_by_path = {
-                record.path: record for record in existing_records
-            }
-            now = datetime.utcnow()
-            for values in records:
-                existing = existing_by_path.get(values['path'])
-                if existing is None:
-                    db.session.add(MultimediaDiscoveredFile(**values))
-                    continue
-                for key, value in values.items():
-                    setattr(existing, key, value)
-                existing.folder_id = folder_id
-                existing.updated_at = now
-
+            _write_manifest_rows(records)
             _renew_discovery_lease(job_id, scan_token)
             return
         except OperationalError as exc:
             db.session.rollback()
             if (
-                not _is_sqlite_locked_error(exc)
+                not sqlite_contention(exc)
                 or retry + 1 >= DISCOVERY_DB_LOCK_RETRIES
             ):
                 raise
@@ -869,10 +843,12 @@ def _scan_folder(
     is_root = folder.parent_id is None
     root_path_text = root.root_path
     folder_path_text = folder.path
+    relative_prefix = folder.relative_path + '/' if folder.relative_path else ''
     root_path = Path(root_path_text)
     folder_path = Path(folder_path_text)
     root_id = root.id
     folder_id = folder.id
+    job_id = job.id
     generation = job.generation
     include_subfolders = job.include_subfolders
     attempt_token = str(uuid.uuid4())
@@ -883,8 +859,18 @@ def _scan_folder(
     discovered_file_batch = []
     entry_errors = 0
     first_error = None
-    processed_entries = 0
     last_heartbeat = time.monotonic()
+    db.session.rollback()
+
+    def claim_checkpoint():
+        db.session.rollback()
+        db.session.connection().exec_driver_sql('BEGIN IMMEDIATE')
+        attempted = MultimediaDiscoveryJob.query.filter_by(id=job_id, scan_token=token).filter(
+            MultimediaDiscoveryJob.status.in_(('running', 'stopping')),
+        ).first()
+        if attempted is None or root.candidate_generation != generation:
+            raise DiscoveryWorkerLeaseLost('El descubrimiento perdió la propiedad del checkpoint.')
+        return attempted
 
     try:
         if is_root and _root_contains_link(root_path):
@@ -892,8 +878,8 @@ def _scan_folder(
         with os.scandir(folder_path) as entries:
             for entry in entries:
                 try:
-                    child = Path(entry.path)
                     if entry.is_dir(follow_symlinks=False):
+                        child = Path(entry.path)
                         if _is_link_or_junction(child):
                             continue
                         if is_excluded_directory(entry.name):
@@ -922,10 +908,7 @@ def _scan_folder(
                             'discovery_generation': generation,
                             'folder_id': folder_id,
                             'path': _normalize_discovered_path(entry.path),
-                            'relative_path': _relative_discovered_path(
-                                entry.path,
-                                root_path_text,
-                            ),
+                            'relative_path': relative_prefix + entry.name,
                             'filename': entry.name,
                             'extension': extension,
                             'size_bytes': (
@@ -938,58 +921,38 @@ def _scan_folder(
                             'attempt_token': attempt_token,
                             'stat_error': stat_error,
                         })
-                        if len(discovered_file_batch) >= DISCOVERY_FILE_BATCH_SIZE:
-                            _persist_discovered_file_batch(
-                                discovered_file_batch,
-                                job.id,
-                                token,
-                                root_id,
-                                generation,
-                                folder_id,
-                            )
-                            discovered_file_batch.clear()
                 except OSError as exc:
                     entry_errors += 1
                     if first_error is None:
                         first_error = exc
-                processed_entries += 1
                 now_monotonic = time.monotonic()
                 if (
-                    processed_entries % DISCOVERY_HEARTBEAT_ENTRIES == 0
+                    len(discovered_file_batch) >= DISCOVERY_FILE_BATCH_SIZE
                     or now_monotonic - last_heartbeat >= 30
                 ):
                     if discovered_file_batch:
                         _persist_discovered_file_batch(
                             discovered_file_batch,
-                            job.id,
+                            job_id,
                             token,
-                            root_id,
-                            generation,
-                            folder_id,
                         )
                         discovered_file_batch.clear()
                     else:
-                        _renew_discovery_lease(job.id, token)
+                        _renew_discovery_lease(job_id, token)
                     last_heartbeat = now_monotonic
     except OSError as exc:
+        job = claim_checkpoint()
         _record_folder_error(root, folder, job, exc, is_root)
         app.logger.warning(
             'No se pudo descubrir la carpeta del trabajo %s: %s',
-            job.id,
+            job_id,
             folder.last_error,
         )
         return
 
+    job = claim_checkpoint()
     if discovered_file_batch:
-        _persist_discovered_file_batch(
-            discovered_file_batch,
-            job.id,
-            token,
-            root_id,
-            generation,
-            folder_id,
-        )
-
+        _write_manifest_rows(discovered_file_batch)
     with db.session.no_autoflush:
         for child in discovered_children:
             _upsert_child_folder(
@@ -1088,7 +1051,7 @@ def _file_manifest_is_complete(job: MultimediaDiscoveryJob) -> bool:
     )
 
 
-def _reconcile_confirmed_absences(root, generation):
+def _reconcile_confirmed_absences(root, generation, recursive):
     observed = MultimediaDiscoveredFile.query.filter_by(
         root_id=root.id, discovery_generation=generation,
     )
@@ -1110,27 +1073,30 @@ def _reconcile_confirmed_absences(root, generation):
     current_files = MultimediaDiscoveredFile.query.filter_by(
         root_id=root.id, discovery_generation=generation,
     ).with_entities(MultimediaDiscoveredFile.path)
-    confirmed_folders = MultimediaFolder.query.filter_by(
-        root_id=root.id, discovery_generation=generation,
-    ).with_entities(MultimediaFolder.path)
-    absent_paths = old_files.join(
-        MultimediaFolder, MultimediaFolder.id == MultimediaDiscoveredFile.folder_id,
-    ).filter(
-        MultimediaFolder.path.in_(confirmed_folders),
+    # A complete recursive manifest also confirms the absence of entire subtrees.
+    if not recursive:
+        old_files = old_files.join(
+            MultimediaFolder, MultimediaFolder.id == MultimediaDiscoveredFile.folder_id,
+        ).filter(MultimediaFolder.parent_id.is_(None))
+    absent_paths = old_files.filter(
         MultimediaDiscoveredFile.path.not_in(current_files),
     ).with_entities(MultimediaDiscoveredFile.path)
+    mark_inventory_missing(absent_paths)
+
+
+def mark_inventory_missing(absent_paths):
+    """Update live inventory without changing immutable discovery snapshots."""
     MultimediaMetadata.query.filter(
-        MultimediaMetadata.path.in_(absent_paths)
-    ).update({'status': 'outdated'}, synchronize_session=False)
-    absent = MultimediaFile.query.filter(
-        MultimediaFile.path.in_(old_files.with_entities(MultimediaDiscoveredFile.path)),
-        MultimediaFile.path.not_in(current_files),
-        MultimediaFile.folder_path.in_(confirmed_folders),
-    )
-    MultimediaDuplicateReview.query.filter(
-        MultimediaDuplicateReview.file_id.in_(absent.with_entities(MultimediaFile.id))
-    ).delete(synchronize_session=False)
-    absent.update(
+        MultimediaMetadata.path.in_(absent_paths), MultimediaMetadata.origin == 'embedded',
+    ).update({
+        'status': 'outdated',
+        'error_code': case(
+            (MultimediaMetadata.status == 'processed', 'missing_processed'),
+            (MultimediaMetadata.status == 'no_metadata', 'missing_no_metadata'),
+            else_=MultimediaMetadata.error_code,
+        ),
+    }, synchronize_session=False)
+    MultimediaFile.query.filter(MultimediaFile.path.in_(absent_paths)).update(
         {'status': 'missing', 'error_message': None},
         synchronize_session=False,
     )
@@ -1239,6 +1205,14 @@ def run_discovery_job(
                 )
 
             current_job = require_lease()
+            manifest_complete = (
+                current_job.cancel_requested_at is None and not current_job.folders_with_errors
+                and _file_manifest_is_complete(current_job)
+            )
+            unavailable = manifest_complete and not os.path.isdir(root.root_path)
+            db.session.rollback()
+            db.session.connection().exec_driver_sql('BEGIN IMMEDIATE')
+            current_job = require_lease()
             if current_job.cancel_requested_at is not None:
                 _set_unfinished_folders_pending(current_job)
                 current_job.status = 'stopped'
@@ -1249,11 +1223,15 @@ def run_discovery_job(
             else:
                 if (
                     current_job.folders_with_errors
-                    or not _file_manifest_is_complete(current_job)
+                    or not manifest_complete or unavailable
                     or root.candidate_generation != current_job.generation
                 ):
                     current_job.status = 'completed_with_errors'
                     current_job.file_manifest_version = 0
+                    if unavailable:
+                        root.availability_status = 'unavailable'
+                        current_job.error_message = 'La ubicación dejó de estar disponible. Se conserva el inventario anterior.'
+                        _upsert_root_folder(root, current_job.generation)
                     if not current_job.error_message:
                         current_job.error_message = (
                             'El descubrimiento no produjo un manifiesto '
@@ -1262,7 +1240,7 @@ def run_discovery_job(
                 else:
                     current_job.status = 'completed'
                     current_job.file_manifest_version = 1
-                    _reconcile_confirmed_absences(root, current_job.generation)
+                    _reconcile_confirmed_absences(root, current_job.generation, current_job.include_subfolders)
                     root.active_generation = current_job.generation
                     root.candidate_generation = None
                     root.availability_status = 'available'
@@ -1337,8 +1315,11 @@ def start_discovery_process(app, job_id: int) -> None:
     process = None
     try:
         job = MultimediaDiscoveryJob.query.get(job_id)
-        if job is None or job.status != 'pending':
+        if job is None or job.status != 'pending' or job.worker_pid:
+            db.session.rollback()
             return
+        scan_token = job.scan_token
+        db.session.rollback()
         environment = os.environ.copy()
         environment['MULTIMEDIA_DISCOVERY_DATABASE_URI'] = db.engine.url.render_as_string(
             hide_password=False,
@@ -1351,7 +1332,7 @@ def start_discovery_process(app, job_id: int) -> None:
                 '-m',
                 'app.services.multimedia_folder_worker',
                 str(job_id),
-                job.scan_token,
+                scan_token,
                 WORKER_OWNER_TOKEN,
             ],
             cwd=str(Path(__file__).resolve().parents[2]),
@@ -1375,12 +1356,15 @@ def start_discovery_process(app, job_id: int) -> None:
             raise RuntimeError(
                 'No se pudo verificar la identidad del proceso trabajador.'
             )
+        db.session.connection().exec_driver_sql('BEGIN IMMEDIATE')
         current_job = MultimediaDiscoveryJob.query.filter_by(
             id=job_id,
-            scan_token=job.scan_token,
+            scan_token=scan_token,
             status='pending',
+            worker_pid=None,
         ).first()
         if current_job is None:
+            db.session.rollback()
             process.terminate()
             process.wait(timeout=PROCESS_EXIT_TIMEOUT_SECONDS)
             return
@@ -1629,6 +1613,7 @@ def reconcile_discovery_job(job_id: int) -> MultimediaDiscoveryJob | None:
 
 def serialize_discovery_job(job: MultimediaDiscoveryJob) -> dict:
     from app.services.multimedia_automatic_sha import automatic_sha_job
+    from app.services.multimedia_index_jobs import INDEX_RESUMABLE, index_waiting_for_lock, index_worker_state
     sha_job = automatic_sha_job(job.id) if job.automatic_sha_path else None
     alive = process_is_running(
         job.worker_pid,
@@ -1690,6 +1675,20 @@ def serialize_discovery_job(job: MultimediaDiscoveryJob) -> dict:
             root_id=root.id, discovery_generation=job.generation,
             path=selected_path,
         ).scalar()
+    sha_blocked = bool(
+        job.automatic_sha_path and not sha_job and job.status == 'completed'
+        and root and root.active_generation == job.generation
+        and index_waiting_for_lock(root.root_path)
+    )
+    sha_state = sha_job.status if sha_job else None
+    if sha_job and sha_job.worker_pid and sha_job.status in ('pending', 'running', 'stopping'):
+        live = index_worker_state(sha_job)
+        if live is None:
+            sha_state = 'identity_unverified'
+        elif not live:
+            sha_state = 'worker_lost'
+        elif sha_job.status == 'running' and sha_job.lease_expires_at and sha_job.lease_expires_at < datetime.utcnow():
+            sha_state = 'stalled'
     return {
         'id': job.id,
         'root_id': job.root_id,
@@ -1703,11 +1702,13 @@ def serialize_discovery_job(job: MultimediaDiscoveryJob) -> dict:
             'job_id': sha_job.id if sha_job else None,
             'path': job.automatic_sha_path,
             'folder_id': selected_folder_id,
-            'status': sha_job.status if sha_job else (
-                'failed' if job.automatic_sha_error else 'waiting'
+            'status': sha_state if sha_job else (
+                'failed' if job.automatic_sha_error else 'blocked' if sha_blocked else 'waiting'
                 if job.status in ('completed', 'pending', 'running', 'stopping') else 'paused'
             ),
-            'error': job.automatic_sha_error,
+            'error': sha_job.error_message if sha_job else job.automatic_sha_error,
+            'stoppable': bool(sha_job and sha_job.status in ('pending', 'running')),
+            'resumable': bool(sha_job and sha_job.status in INDEX_RESUMABLE),
             'processed': sha_job.files_processed + sha_job.files_skipped if sha_job else 0,
             'total': sha_job.files_found if sha_job else 0,
         } if job.automatic_sha_path else None),

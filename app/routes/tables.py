@@ -1,4 +1,5 @@
 from flask import Blueprint, render_template, request, redirect, url_for, flash, jsonify, abort
+from app.routes.table_pagination import PAGE_SIZE, record_page
 from app.models.database import db, DynamicTable, TableField
 from app.models.multimedia import METADATA_TABLES
 from sqlalchemy import inspect, text
@@ -110,22 +111,25 @@ def _form_value(field: TableField, value: Any) -> Any:
 
 @bp.route('/')
 def index():
-    """Lista todas las tablas dinámicas"""
-    # Obtener todas las tablas registradas
-    tables = DynamicTable.query.all()
-    
-    # Obtener información real de las tablas desde la base de datos
-    inspector = inspect(db.engine)
-    existing_tables = inspector.get_table_names()
-    
-    # Añadir información sobre el número real de registros
-    for table in tables:
-        if table.name in existing_tables:
-            result = db.session.execute(text(f'SELECT COUNT(*) FROM "{table.name}"')).scalar()
-            table.record_count = result
-        else:
-            table.record_count = 0
-    
+    """Lista las tablas f?sicas con sus datos de gesti?n, si existen."""
+    registered = {table.name: table for table in DynamicTable.query.all()}
+    connection = db.session.connection()
+    inspector = inspect(connection)
+    quote = connection.dialect.identifier_preparer.quote_identifier
+    tables = []
+    for name in inspector.get_table_names():
+        table = registered.get(name)
+        tables.append({
+            'name': name,
+            'id': table.id if table and name.casefold() not in METADATA_TABLES else None,
+            'description': table.description if table else None,
+            'created_at': table.created_at if table else None,
+            'field_count': len(inspector.get_columns(name)),
+            'record_count': connection.exec_driver_sql(
+                f'SELECT COUNT(*) FROM {quote(name)}'
+            ).scalar(),
+        })
+
     return render_template('tables/index.html', tables=tables)
 
 @bp.route('/create', methods=['GET', 'POST'])
@@ -350,20 +354,28 @@ def manage_records(table_id):
             columns.append(f'"{name}"')
             seen.add(name)
     field_names = ', '.join(columns)
+    page, offset = record_page()
     try:
-        result = db.session.execute(text(f'SELECT {field_names} FROM "{table.name}" ORDER BY "id" DESC')).mappings().all()
+        result = db.session.execute(
+            text(f'SELECT {field_names} FROM "{table.name}" ORDER BY "id" DESC '
+                 'LIMIT :limit OFFSET :offset'),
+            {'limit': PAGE_SIZE + 1, 'offset': offset},
+        ).mappings().all()
     except Exception as exc:
         flash(f'No se pudieron obtener los registros: {exc}', 'error')
         return redirect(url_for('tables.edit_table', table_id=table_id))
 
     rows = []
-    for item in result:
+    for item in result[:PAGE_SIZE]:
         row = {'__record_id': item.get('id')}
         for field in fields:
             row[field.name] = _present_value(field, item.get(field.name))
         rows.append(row)
 
-    return render_template('tables/records_list.html', table=table, fields=fields, rows=rows)
+    return render_template(
+        'tables/records_list.html', table=table, fields=fields, rows=rows,
+        page=page, has_next=len(result) > PAGE_SIZE,
+    )
 
 
 @bp.route('/<int:table_id>/records/delete-all', methods=['POST'])

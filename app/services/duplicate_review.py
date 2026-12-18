@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import ctypes
-import hashlib
+import stat
 import io
 import logging
 import os
@@ -11,10 +11,12 @@ import tempfile
 import threading
 import time
 from datetime import datetime
+from itertools import groupby
 from pathlib import Path, PureWindowsPath
 
 from PIL import Image, ImageOps, UnidentifiedImageError
 from sqlalchemy import and_, case, func, or_
+from sqlalchemy.dialects.sqlite import insert
 
 from app import db
 from app.models.multimedia import (
@@ -128,12 +130,19 @@ def _root_availability(normalized: str, root_path: Path) -> str:
     return 'checking'
 
 
-def _review_aggregates():
-    valid_review = and_(
+def review_decision_condition():
+    return and_(
         MultimediaDuplicateReview.file_id == MultimediaFile.id,
         MultimediaDuplicateReview.sha256 == MultimediaFile.sha256,
         MultimediaDuplicateReview.decision.in_(('keep', 'candidate')),
     )
+
+
+def exact_indexed_condition():
+    return and_(MultimediaFile.status == 'indexed', valid_sha256_condition())
+
+
+def _review_aggregates():
     query = db.session.query(
         MultimediaFile.sha256.label('digest'),
         func.count(MultimediaFile.id).label('file_count'),
@@ -152,10 +161,7 @@ def _review_aggregates():
             else_=0,
         )).label('candidate_count'),
         func.min(MultimediaFile.folder_path).label('first_location'),
-    ).outerjoin(MultimediaDuplicateReview, valid_review).filter(
-        MultimediaFile.status == 'indexed',
-        valid_sha256_condition(),
-    )
+    ).select_from(MultimediaFile).outerjoin(MultimediaDuplicateReview, review_decision_condition())
     return query
 
 
@@ -167,36 +173,50 @@ def _is_reviewed(group) -> bool:
     )
 
 
-def _base_groups(config):
+def _current_copy():
+    """Require a compatible active manifest, even for copies outside the reference."""
+    from app.services import multimedia_explorer as explorer
+
+    entry = MultimediaDiscoveredFile
+    state = explorer._snapshots().prefix_with('MATERIALIZED')
+    # Look up each path by (root, generation, path). A flat join can make
+    # SQLite scan the entire manifest once per candidate copy.
+    compatible = db.session.query(entry.id).filter(
+        explorer._active_entries(entry, state), entry.path == MultimediaFile.path,
+        entry.media_type.isnot(None),
+        explorer._compatible(entry), ~explorer._conflict(entry, state),
+    ).correlate(MultimediaFile, state).exists()
+    return db.session.query(state.c.root_id).filter(
+        state.c.job_id.isnot(None), compatible,
+    ).correlate(MultimediaFile).exists()
+
+
+def _base_groups(config, reference=None, current=None):
     query = _review_aggregates()
     root_filter = _roots_filter(_configured_roots(config))
     if root_filter is not None:
         query = query.filter(root_filter)
+    if reference:
+        inside = _roots_filter([(reference, None)])
+        # Restrict candidate hashes first, then retain all matching copies.
+        candidates = db.session.query(MultimediaFile.sha256).filter(inside).correlate(None)
+        # Evaluate status after the selective SHA lookup instead of using the
+        # status index to visit every indexed file for a small folder.
+        query = query.filter(
+            MultimediaFile.sha256.in_(candidates),
+            case((exact_indexed_condition(), 1), else_=0) == 1,
+            current if current is not None else _current_copy(),
+        ).having(
+            func.max(case((inside, 1), else_=0)) == 1,
+        )
+    else:
+        query = query.filter(exact_indexed_condition())
     return query.group_by(MultimediaFile.sha256).having(
         func.count(MultimediaFile.id) > 1
     )
 
 
-def get_duplicate_review_page(
-    config,
-    page: int = 1,
-    per_page: int = 20,
-    sort: str = 'copies',
-    order: str = 'desc',
-    location: str = 'all',
-    review: str = 'all',
-    min_copies: int = 2,
-    max_copies: int | None = None,
-    min_size: int = 0,
-    max_size: int | None = None,
-) -> dict:
-    """Return one page of exact SHA-256 groups, summary metrics and file details."""
-    if page < 1 or not 1 <= per_page <= 50:
-        raise ValueError('La paginación debe estar entre 1 y 50 elementos.')
-    if sort not in ('copies', 'size', 'location', 'review'):
-        raise ValueError('El orden solicitado no es válido.')
-    if order not in ('asc', 'desc'):
-        raise ValueError('El sentido del orden no es válido.')
+def _filtered_groups(config, reference, location, review, min_copies, max_copies, min_size, max_size, current=None):
     if location not in ('all', 'local', 'nas'):
         raise ValueError('El filtro de ubicación no es válido.')
     if review not in ('all', 'pending', 'reviewed'):
@@ -215,27 +235,8 @@ def get_duplicate_review_page(
         raise ValueError('El tamaño máximo debe ser mayor o igual al mínimo.')
 
     roots = _configured_roots(config)
-    base = _base_groups(config).subquery()
-    summary_query = db.session.query(
-        func.count().label('group_count'),
-        func.coalesce(func.sum(base.c.file_count), 0).label('file_count'),
-        func.coalesce(func.sum(
-            base.c.total_bytes - base.c.largest_file
-        ), 0).label('recoverable_bytes'),
-        func.coalesce(func.sum(case(
-            (
-                and_(
-                    base.c.decided_count == base.c.file_count,
-                    base.c.keep_count == 1,
-                    base.c.candidate_count == base.c.file_count - 1,
-                ),
-                1,
-            ),
-            else_=0,
-        )), 0).label('reviewed_count'),
-    ).select_from(base).one()
-
-    query = _base_groups(config).having(
+    scoped_groups = _base_groups(config, reference, current)
+    query = scoped_groups.having(
         func.count(MultimediaFile.id) >= min_copies
     )
     if max_copies is not None:
@@ -281,13 +282,7 @@ def get_duplicate_review_page(
             (root, Path(root)) for root in location_roots
         ])
         if matching_file_filter is None:
-            return {
-                'summary': _summary_result(summary_query),
-                'groups': [],
-                'page': page,
-                'per_page': per_page,
-                'total': 0,
-            }
+            return scoped_groups, query.having(False), group_recoverable_bytes
         matching_digests = db.session.query(
             MultimediaFile.sha256
         ).filter(
@@ -297,6 +292,112 @@ def get_duplicate_review_page(
         query = query.having(
             MultimediaFile.sha256.in_(matching_digests.select())
         )
+
+    return scoped_groups, query, group_recoverable_bytes
+
+
+def mark_location_candidates(config, reference, target, **filters):
+    if not reference or target not in ('reference', 'other'):
+        raise DuplicateReviewError('Selecciona una carpeta de referencia y una ubicación válida.')
+    current = _current_copy()
+    _, groups, _ = _filtered_groups(config, reference, current=current, **filters)
+    file = MultimediaFile
+    review = MultimediaDuplicateReview
+    copies = db.session.query(file.sha256, file.id, file.folder_path, review.decision).outerjoin(
+        review, review_decision_condition()
+    ).filter(
+        file.sha256.in_(groups.with_entities(file.sha256).correlate(None)),
+        exact_indexed_condition(), current,
+    )
+    allowed = _roots_filter(_configured_roots(config))
+    if allowed is not None:
+        copies = copies.filter(allowed)
+    # A previous digest can still occupy the primary key for this file.
+    statement = insert(review)
+    statement = statement.on_conflict_do_update(
+        index_elements=[review.file_id],
+        set_={key: statement.excluded[key] for key in ('sha256', 'decision', 'updated_at')},
+        where=review.sha256 != statement.excluded.sha256,
+    )
+    pending = []
+    marked = skipped = kept = 0
+    try:
+        db.session.connection().exec_driver_sql('BEGIN IMMEDIATE')
+        rows = copies.order_by(file.sha256).yield_per(1000)
+        for digest, items in groupby(rows, key=lambda row: row.sha256):
+            selected, opposite = [], []
+            for item in items:
+                inside = _path_is_within(item.folder_path, reference)
+                (selected if inside == (target == 'reference') else opposite).append(item)
+            # Never replace a manual choice or pick arbitrarily between copies.
+            available = [item for item in opposite if item.decision != 'candidate']
+            chosen = [item for item in available if item.decision == 'keep']
+            if (not selected or any(item.decision == 'keep' for item in selected)
+                    or len(chosen or available) != 1):
+                skipped += 1
+                continue
+            if not chosen:
+                pending.append(dict(file_id=available[0].id, sha256=digest, decision='keep'))
+                kept += 1
+            for item in selected:
+                if not item.decision:
+                    pending.append(dict(file_id=item.id, sha256=digest, decision='candidate'))
+                    marked += 1
+            if len(pending) >= 500:
+                db.session.connection().execute(statement, pending)
+                pending.clear()
+        if pending:
+            db.session.connection().execute(statement, pending)
+        db.session.commit()
+    except Exception:
+        db.session.rollback()
+        raise
+    return {'marked': marked, 'kept': kept, 'skipped': skipped}
+
+
+def get_duplicate_review_page(
+    config,
+    page: int = 1,
+    per_page: int = 20,
+    sort: str = 'copies',
+    order: str = 'desc',
+    location: str = 'all',
+    review: str = 'all',
+    min_copies: int = 2,
+    max_copies: int | None = None,
+    min_size: int = 0,
+    max_size: int | None = None,
+    reference: str | None = None,
+) -> dict:
+    """Return one page of exact SHA-256 groups, summary metrics and file details."""
+    if page < 1 or not 1 <= per_page <= 50:
+        raise ValueError('La paginación debe estar entre 1 y 50 elementos.')
+    if sort not in ('copies', 'size', 'location', 'review'):
+        raise ValueError('El orden solicitado no es válido.')
+    if order not in ('asc', 'desc'):
+        raise ValueError('El sentido del orden no es válido.')
+    scoped_groups, query, group_recoverable_bytes = _filtered_groups(
+        config, reference, location, review, min_copies, max_copies, min_size, max_size,
+    )
+    base = scoped_groups.subquery()
+    summary_query = db.session.query(
+        func.count().label('group_count'),
+        func.coalesce(func.sum(base.c.file_count), 0).label('file_count'),
+        func.coalesce(func.sum(
+            base.c.total_bytes - base.c.largest_file
+        ), 0).label('recoverable_bytes'),
+        func.coalesce(func.sum(case(
+            (
+                and_(
+                    base.c.decided_count == base.c.file_count,
+                    base.c.keep_count == 1,
+                    base.c.candidate_count == base.c.file_count - 1,
+                ),
+                1,
+            ),
+            else_=0,
+        )), 0).label('reviewed_count'),
+    ).select_from(base).one()
 
     ordering = {
         'copies': func.count(MultimediaFile.id),
@@ -340,17 +441,7 @@ def get_duplicate_review_page(
             },
         })
     return {
-        'summary': {
-            'group_count': int(summary_query.group_count or 0),
-            'file_count': int(summary_query.file_count or 0),
-            'pending_groups': max(
-                0,
-                int(summary_query.group_count or 0)
-                - int(summary_query.reviewed_count or 0),
-            ),
-            'reviewed_groups': int(summary_query.reviewed_count or 0),
-            'recoverable_bytes': int(summary_query.recoverable_bytes or 0),
-        },
+        'summary': _summary_result(summary_query),
         'groups': groups,
         'page': page,
         'per_page': per_page,
@@ -363,6 +454,7 @@ def get_duplicate_group_files(
     digest: str,
     page: int = 1,
     per_page: int = 24,
+    reference: str | None = None,
 ) -> dict:
     if not isinstance(digest, str) or not _SHA256_RE.fullmatch(digest):
         raise DuplicateReviewError('El SHA-256 del grupo no es válido.')
@@ -370,7 +462,7 @@ def get_duplicate_group_files(
         raise DuplicateReviewError('La paginación de archivos debe estar entre 1 y 50.')
 
     roots = _configured_roots(config)
-    group = _base_groups(config).filter(
+    group = _base_groups(config, reference).filter(
         MultimediaFile.sha256 == digest
     ).first()
     if group is None:
@@ -393,6 +485,8 @@ def get_duplicate_group_files(
     root_filter = _roots_filter(roots)
     if root_filter is not None:
         query = query.filter(root_filter)
+    if reference:
+        query = query.filter(_current_copy()).order_by(_roots_filter([(reference, None)]).desc())
     total = query.count()
     entry = MultimediaDiscoveredFile
     metadata = MultimediaMetadata
@@ -444,6 +538,7 @@ def get_duplicate_group_files(
             'id': record.id,
             'filename': record.filename,
             'path': record.path,
+            'in_reference': bool(reference and _path_is_within(record.folder_path, reference)),
             'source': root_label,
             'location': location_kind,
             'location_label': 'NAS / red' if location_kind == 'nas' else 'Disco local',
@@ -574,10 +669,14 @@ def save_file_decision(config, digest: str, file_id: int, state: str) -> dict:
     }
 
 
-def get_thumbnail_path(config, file_id: int) -> Path:
+def validated_duplicate_source(config, file_id: int):
     record = MultimediaFile.query.filter_by(id=file_id, status='indexed').first()
     if record is None:
         raise FileNotFoundError('El archivo no está disponible en el inventario.')
+    return validated_media_path(config, record), record.sha256
+
+
+def validated_media_path(config, record):
     roots = _configured_roots(config)
     root, root_path = _root_for_path(record.path, roots)
     if roots and root is None:
@@ -620,6 +719,24 @@ def get_thumbnail_path(config, file_id: int) -> Path:
         and current_stat.st_mtime_ns != record.mtime_ns
     ):
         raise FileNotFoundError('El original cambió desde su última indexación.')
+    if not stat.S_ISREG(current_stat.st_mode):
+        raise FileNotFoundError('El original ya no está disponible.')
+    return source
+
+
+_preview_locks = [threading.Lock() for _ in range(32)]
+
+
+def get_thumbnail_path(config, file_id: int) -> Path:
+    source, digest = validated_duplicate_source(config, file_id)
+    if not digest:
+        raise ValueError('El archivo no tiene un SHA-256 válido.')
+    return media_thumbnail(config, source, digest, file_id)
+
+
+def media_thumbnail(config, source, digest, file_id):
+    if digest is None:
+        return _create_preview(source, None, file_id)
     if source.suffix.lower() in {'.mp4', '.avi', '.mov', '.wmv', '.flv', '.mkv'}:
         raise ValueError('No se generan miniaturas para vídeos en esta fase.')
 
@@ -628,17 +745,17 @@ def get_thumbnail_path(config, file_id: int) -> Path:
         Path(config.get('BASEDIR', Path.cwd())) / 'data' / 'thumbnails',
     ))
     cache_dir.mkdir(parents=True, exist_ok=True)
-    signature = '{}:{}:{}:{}:{}'.format(
-        record.id,
-        record.path,
-        record.sha256,
-        current_stat.st_size,
-        current_stat.st_mtime_ns,
-    )
-    cache_name = hashlib.sha256(signature.encode('utf-8')).hexdigest() + '.jpg'
-    cached = cache_dir / cache_name
-    if cached.is_file():
-        return cached
+    if not digest or not _SHA256_RE.fullmatch(digest):
+        raise ValueError('El archivo no tiene un SHA-256 válido.')
+    cached = cache_dir / ('preview-' + digest + '.jpg')
+    # Concurrent requests for identical copies share one decode.
+    with _preview_locks[int(digest[:2], 16) % len(_preview_locks)]:
+        if cached.is_file():
+            return cached
+        return _create_preview(source, cached, file_id)
+
+
+def _create_preview(source, cached, file_id):
 
     try:
         if source.suffix.lower() in _RAW_EXTENSIONS:
@@ -648,6 +765,7 @@ def get_thumbnail_path(config, file_id: int) -> Path:
                 raw_thumbnail = raw_image.extract_thumb()
             if raw_thumbnail.format == rawpy.ThumbFormat.JPEG:
                 with Image.open(io.BytesIO(raw_thumbnail.data)) as image:
+                    image.thumbnail((320, 240))
                     preview = image.copy()
             elif raw_thumbnail.format == rawpy.ThumbFormat.BITMAP:
                 preview = Image.fromarray(raw_thumbnail.data)
@@ -655,23 +773,29 @@ def get_thumbnail_path(config, file_id: int) -> Path:
                 raise ValueError('El formato RAW no contiene una miniatura compatible.')
         else:
             with Image.open(source) as image:
-                preview = ImageOps.exif_transpose(image).copy()
+                # Let Pillow use reduced JPEG decoding before EXIF rotation.
+                rotated = image.getexif().get(274) in (5, 6, 7, 8)
+                image.thumbnail((240, 320) if rotated else (320, 240))
+                preview = ImageOps.exif_transpose(image)
         preview.thumbnail((320, 240))
-        if preview.mode not in ('RGB', 'L'):
-            preview = preview.convert('RGB')
-        elif preview.mode == 'L':
+        if preview.mode != 'RGB':
             preview = preview.convert('RGB')
         try:
+            if cached is None:
+                output = io.BytesIO()
+                preview.save(output, format='JPEG', quality=82)
+                output.seek(0)
+                return output
             temporary_name = None
             try:
                 with tempfile.NamedTemporaryFile(
                     prefix='thumb-',
                     suffix='.jpg',
-                    dir=str(cache_dir),
+                    dir=str(cached.parent),
                     delete=False,
                 ) as temporary:
                     temporary_name = temporary.name
-                preview.save(temporary_name, format='JPEG', quality=82, optimize=True)
+                preview.save(temporary_name, format='JPEG', quality=82)
                 os.replace(temporary_name, cached)
             finally:
                 if temporary_name and os.path.exists(temporary_name):

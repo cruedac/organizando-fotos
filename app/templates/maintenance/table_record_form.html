@@ -1,0 +1,59 @@
+{% extends "base.html" %}
+
+{% block title %}{% if mode == 'edit' %}Editar{% else %}Añadir{% endif %} registro · {{ table_name }}{% endblock %}
+
+{% block content %}
+<div class="row justify-content-center">
+    <div class="col-lg-8">
+        <h1 class="h3 mb-3">{% if mode == 'edit' %}Editar{% else %}Añadir{% endif %} registro en {{ table_name }}</h1>
+
+        {% if errors %}
+        <div class="alert alert-danger">
+            <ul class="mb-0">{% for error in errors %}<li>{{ error }}</li>{% endfor %}</ul>
+        </div>
+        {% endif %}
+
+        <form method="post" class="card">
+            <div class="card-body">
+                {% for field in fields %}
+                <div class="mb-3">
+                    <label class="form-label" for="field-{{ loop.index }}">{{ field.name }}</label>
+                    {% if field.type == 'bool' %}
+                    <div class="form-check">
+                        <input class="form-check-input" type="checkbox" id="field-{{ loop.index }}"
+                               name="{{ field.name }}" value="true"
+                               {% if values[field.name] in (true, 'True', 'true', '1') %}checked{% endif %}>
+                        <label class="form-check-label" for="field-{{ loop.index }}">Sí</label>
+                    </div>
+                    {% elif field.type == 'int' %}
+                    <input class="form-control" type="number" step="1" id="field-{{ loop.index }}"
+                           name="{{ field.name }}" value="{{ values[field.name] }}"
+                           {% if field.required %}required{% endif %}>
+                    {% elif field.type == 'float' %}
+                    <input class="form-control" type="number" step="any" id="field-{{ loop.index }}"
+                           name="{{ field.name }}" value="{{ values[field.name] }}"
+                           {% if field.required %}required{% endif %}>
+                    {% elif field.type == 'date' %}
+                    <input class="form-control" type="date" id="field-{{ loop.index }}"
+                           name="{{ field.name }}" value="{{ values[field.name] }}"
+                           {% if field.required %}required{% endif %}>
+                    {% elif field.type == 'datetime' %}
+                    <input class="form-control" type="datetime-local" id="field-{{ loop.index }}"
+                           name="{{ field.name }}" value="{{ values[field.name] }}"
+                           {% if field.required %}required{% endif %}>
+                    {% else %}
+                    <textarea class="form-control" id="field-{{ loop.index }}" name="{{ field.name }}"
+                              rows="2" {% if field.required %}required{% endif %}>{{ values[field.name] }}</textarea>
+                    {% endif %}
+                    {% if not field.required %}<div class="form-text">Opcional</div>{% endif %}
+                </div>
+                {% endfor %}
+            </div>
+            <div class="card-footer d-flex gap-2">
+                <button class="btn btn-primary" type="submit">{% if mode == 'edit' %}Guardar cambios{% else %}Crear registro{% endif %}</button>
+                <a class="btn btn-outline-secondary" href="{{ url_for('maintenance.operate_table', table_name=table_name) }}">Cancelar</a>
+            </div>
+        </form>
+    </div>
+</div>
+{% endblock %}

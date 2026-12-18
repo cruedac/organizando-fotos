@@ -2,23 +2,23 @@
 from __future__ import annotations
 
 import json
-import logging
 import os
-import threading
-import time
-import traceback
 import uuid
 from datetime import datetime, timedelta
 from pathlib import Path
 
-from sqlalchemy import and_, or_
+from sqlalchemy import and_, false, func, or_
 from sqlalchemy.exc import IntegrityError
 
 from app import db
-from app.models.multimedia import MultimediaFile, MultimediaVisualJob
+from app.models.multimedia import MultimediaDiscoveredFile, MultimediaFile, MultimediaFolder, MultimediaRoot, MultimediaVisualJob
+from app.services.multimedia_diagnostics import describe_error
+from app.services.multimedia_index_jobs import (
+    INDEX_ACTIVE, INDEX_RESUMABLE, begin_index_write, finish_index_attempt, index_lock, recover_process_jobs,
+)
+from app.services.multimedia_worker_process import process_is_running, process_start_identity
 from app.services.multimedia_operation_lock import (
     acquire_operation_lock,
-    release_operation_lock,
 )
 from app.services.multimedia_worker_activity import (
     get_worker_events,
@@ -34,9 +34,6 @@ from app.services.visual_hashing import (
 )
 
 VISUAL_LEASE_SECONDS = 300
-logger = logging.getLogger(__name__)
-_worker_registry_lock = threading.Lock()
-_active_worker_ids = set()
 
 
 class VisualWorkerLeaseLost(RuntimeError):
@@ -58,6 +55,7 @@ def _candidate_query(
     root_path: str,
     selection_ids: list | None,
     discovered_directories: list[str] | None = None,
+    root_id=None, generation=None, force=False,
 ):
     scope_filter = (
         MultimediaFile.folder_path.in_(discovered_directories)
@@ -70,10 +68,20 @@ def _candidate_query(
         MultimediaFile.status == 'indexed',
     )
     if selection_ids is not None:
-        if not selection_ids:
-            return query.filter(MultimediaFile.id < 0)
         query = query.filter(MultimediaFile.id.in_(selection_ids))
-    return query
+    if root_id is None:
+        # Without a promoted manifest we must still validate each path on disk.
+        return query, false()
+
+    from app.services.multimedia_explorer import _observations, _snapshots
+
+    entry = MultimediaDiscoveredFile
+    query = query.join(entry, and_(
+        entry.root_id == root_id, entry.discovery_generation == generation,
+        entry.path == MultimediaFile.path, entry.media_type == 'image',
+    ))
+    sha, _, visual, _ = _observations(entry, _snapshots().prefix_with('MATERIALIZED'))
+    return query.filter(sha == 'current'), false() if force else visual == 'current'
 
 
 def _validate_selected_files(
@@ -109,47 +117,45 @@ def _validate_selected_files(
     return sorted(file_ids)
 
 
-def recover_expired_visual_jobs() -> int:
-    now = datetime.utcnow()
-    query = MultimediaVisualJob.query.filter(
-        MultimediaVisualJob.status.in_(('pending', 'running')),
-    )
-    with _worker_registry_lock:
-        active_worker_ids = tuple(_active_worker_ids)
-    lost_jobs = [
-        job for job in query.all()
-        if job.id not in active_worker_ids
-    ]
-    for job in lost_jobs:
-        release_operation_lock(job.scan_token)
-    if lost_jobs:
-        recovered = MultimediaVisualJob.query.filter(
-            MultimediaVisualJob.id.in_([job.id for job in lost_jobs]),
-            MultimediaVisualJob.status.in_(('pending', 'running')),
-        ).update({
-            'status': 'interrupted',
-            'active_lock': None,
-            'lease_expires_at': None,
-            'worker_pid': None,
-            'phase': 'worker_lost',
-            'updated_at': now,
-        }, synchronize_session=False)
-    else:
-        recovered = 0
-    if lost_jobs:
+def visual_lock(job):
+    return index_lock(job, 'visual')
+
+
+def finish_visual_attempt(job, status, phase, message=None):
+    finish_index_attempt(job, status, phase, message, kind='visual')
+
+
+def recover_expired_visual_jobs(*, reaped=None):
+    return recover_process_jobs(MultimediaVisualJob, 'visual', finish_visual_attempt, reaped=reaped)
+
+
+def validate_visual_scope(job):
+    if job.discovery_root_id is None and job.discovery_generation is None and job.discovery_folder_id is None:
+        return
+    root = db.session.get(MultimediaRoot, job.discovery_root_id)
+    folder = db.session.get(MultimediaFolder, job.discovery_folder_id)
+    if (root is None or folder is None or root.active_generation != job.discovery_generation
+            or folder.root_id != root.id or folder.discovery_generation != root.active_generation
+            or normalize_path(Path(folder.path)) != normalize_path(Path(job.root_path))):
+        raise ValueError('La generación o el ámbito del análisis visual ya no están activos.')
+
+
+def stop_visual_job(job_id):
+    try:
+        begin_index_write()
+        job = db.session.get(MultimediaVisualJob, job_id)
+        if job is None or job.status not in INDEX_ACTIVE or visual_lock(job) is None:
+            raise RuntimeError('El análisis visual no está activo.')
+        if job.status == 'pending' and job.worker_pid is None:
+            finish_visual_attempt(job, 'stopped', 'stopped')
+        else:
+            job.status = 'stopping'
+            job.cancel_requested_at = job.updated_at = datetime.utcnow()
         db.session.commit()
-    else:
+        return job
+    except Exception:
         db.session.rollback()
-    for job in lost_jobs:
-        record_worker_event(
-            'visual',
-            job.id,
-            'worker_lost',
-            'worker_lost',
-            message='No se encontró el worker registrado; progreso persistido conservado.',
-            worker_pid=job.worker_pid,
-        )
-    return recovered
+        raise
 
 
 def create_visual_job(
@@ -170,11 +176,12 @@ def create_visual_job(
         if file_ids is not None
         else None
     )
-    total = _candidate_query(
-        root_path,
-        selection,
-        discovered_directories,
-    ).count()
+    candidates, reusable = _candidate_query(
+        root_path, selection, discovered_directories, discovery_root_id, discovery_generation, force_reanalysis,
+    )
+    total, skipped = candidates.with_entities(
+        func.count(MultimediaFile.id), func.count().filter(reusable),
+    ).one()
     if not total:
         raise ValueError('No hay archivos de imagen indexados para analizar.')
 
@@ -191,6 +198,7 @@ def create_visual_job(
         scan_token=str(uuid.uuid4()),
         status='pending',
         files_total=total,
+        files_skipped=skipped,
         lease_expires_at=now + timedelta(seconds=VISUAL_LEASE_SECONDS),
     )
     db.session.add(job)
@@ -213,13 +221,15 @@ def _job_payload(job: MultimediaVisualJob) -> dict:
     serialize = lambda value: value.isoformat() if value else None
     worker_alive = is_visual_worker_active(job.id)
     display_status = job.status
-    if job.status == 'running' and not worker_alive:
+    if job.status in ('running', 'stopping') and worker_alive is None:
+        display_status = 'identity_unverified'
+    elif job.status in ('running', 'stopping') and worker_alive is False:
         display_status = 'worker_lost'
     elif (
         job.status == 'running'
         and worker_alive
-        and job.checkpoint_at
-        and (datetime.utcnow() - job.checkpoint_at).total_seconds() >= 900
+        and job.heartbeat_at
+        and (datetime.utcnow() - job.heartbeat_at).total_seconds() >= 900
     ):
         display_status = 'stalled'
     elif job.status == 'interrupted':
@@ -263,19 +273,21 @@ def _job_payload(job: MultimediaVisualJob) -> dict:
             and job.checkpoint_at is not None
             and (datetime.utcnow() - job.checkpoint_at).total_seconds() >= 120
         ),
-        'resumable': display_status in ('worker_lost', 'error'),
+        'resumable': job.status in INDEX_RESUMABLE,
+        'stoppable': job.status in ('pending', 'running'),
     }
 
 
 def get_visual_job(job_id: int) -> dict | None:
-    recover_expired_visual_jobs()
     job = MultimediaVisualJob.query.get(job_id)
     return _job_payload(job) if job is not None else None
 
 
-def is_visual_worker_active(job_id: int) -> bool:
-    with _worker_registry_lock:
-        return job_id in _active_worker_ids
+def is_visual_worker_active(job_id):
+    job = db.session.get(MultimediaVisualJob, job_id)
+    if job is None or job.status not in INDEX_ACTIVE:
+        return False
+    return process_is_running(job.worker_pid, job.worker_process_started_at)
 
 
 def resume_visual_job(
@@ -283,22 +295,11 @@ def resume_visual_job(
     operation_root: Path | None = None,
 ) -> MultimediaVisualJob | None:
     recover_expired_visual_jobs()
-    with _worker_registry_lock:
-        if job_id in _active_worker_ids:
-            raise RuntimeError('El trabajador de este análisis sigue activo.')
-    job = MultimediaVisualJob.query.get(job_id)
+    job = db.session.get(MultimediaVisualJob, job_id)
     if job is None:
         return None
-    now = datetime.utcnow()
-    if (
-        job.status in ('pending', 'running')
-        and job.lease_expires_at
-        and job.lease_expires_at > now
-    ):
-        raise RuntimeError('El análisis visual sigue activo.')
-    if job.status not in ('interrupted', 'failed', 'pending', 'running'):
+    if job.status not in INDEX_RESUMABLE:
         raise RuntimeError('El trabajo no está disponible para reanudarse.')
-
     try:
         root = normalize_root(job.root_path)
         selection = json.loads(job.selection_json) if job.selection_json else None
@@ -307,19 +308,19 @@ def resume_visual_job(
     except (OSError, ValueError, TypeError) as exc:
         raise RuntimeError('La raíz o selección del análisis ya no es válida.') from exc
 
-    previous_token = job.scan_token
-    job.status = 'pending'
-    job.active_lock = 'visual'
-    job.scan_token = str(uuid.uuid4())
-    job.lease_expires_at = now + timedelta(seconds=VISUAL_LEASE_SECONDS)
-    job.updated_at = now
-    job.phase = 'waiting_for_worker'
-    job.current_item = None
-    job.worker_pid = None
-    job.heartbeat_at = now
-    job.finished_at = None
     try:
-        release_operation_lock(previous_token)
+        begin_index_write()
+        job = db.session.get(MultimediaVisualJob, job_id)
+        if job.status not in INDEX_RESUMABLE or visual_lock(job) is not None:
+            raise RuntimeError('El análisis visual no se puede reanudar.')
+        validate_visual_scope(job)
+        now = datetime.utcnow()
+        job.status, job.phase, job.active_lock = 'pending', 'waiting_for_worker', 'visual'
+        job.scan_token = str(uuid.uuid4())
+        job.lease_expires_at = now + timedelta(seconds=VISUAL_LEASE_SECONDS)
+        job.updated_at = now
+        job.current_item = job.worker_pid = job.worker_process_started_at = job.cancel_requested_at = None
+        job.error_message = job.finished_at = None
         acquire_operation_lock(
             normalize_path(operation_root or root),
             'visual',
@@ -330,17 +331,9 @@ def resume_visual_job(
     except IntegrityError as exc:
         db.session.rollback()
         raise RuntimeError('Ya hay un análisis visual activo.') from exc
-    return job
-
-
-def _require_lease(job_id: int, scan_token: str) -> MultimediaVisualJob:
-    job = MultimediaVisualJob.query.filter_by(
-        id=job_id,
-        scan_token=scan_token,
-        status='running',
-    ).first()
-    if job is None:
-        raise VisualWorkerLeaseLost('El trabajo fue reclamado por otro proceso.')
+    except Exception:
+        db.session.rollback()
+        raise
     return job
 
 
@@ -362,266 +355,165 @@ def _record_failure(record: MultimediaFile, error: Exception, root: Path) -> Non
     record.visual_error = _safe_error(error, Path(record.path), root)
 
 
-def run_visual_job(app, job_id: int) -> None:
+class VisualStopRequested(Exception):
+    pass
+
+
+def run_visual_job(app, job_id, token=None):
     with app.app_context():
-        now = datetime.utcnow()
-        claimed = MultimediaVisualJob.query.filter_by(
-            id=job_id,
-            status='pending',
-        ).update({
-            'status': 'running',
-            'started_at': now,
-            'updated_at': now,
-            'lease_expires_at': now + timedelta(seconds=VISUAL_LEASE_SECONDS),
-        }, synchronize_session=False)
-        db.session.commit()
-        if not claimed:
+        pid = os.getpid()
+        identity = process_start_identity(pid)
+        if identity is None:
             return
 
-        job = MultimediaVisualJob.query.get(job_id)
-        root = Path(job.root_path)
-        scan_token = job.scan_token
-        selection = json.loads(job.selection_json) if job.selection_json else None
-        force_reanalysis = job.force_reanalysis
-        batch_size = max(1, int(app.config.get('VISUAL_JOB_BATCH_SIZE', 25)))
-        job.worker_pid = os.getpid()
-        job.phase = 'preparing'
-        job.current_item = None
-        job.heartbeat_at = now
-        job.checkpoint_at = now
-        db.session.commit()
-        record_worker_event('visual', job_id, 'started', 'preparing')
+        def owned(states=('running',), cursor=None):
+            begin_index_write()
+            job = db.session.get(MultimediaVisualJob, job_id)
+            if (job is None or job.scan_token != token or job.worker_pid != pid
+                    or job.worker_process_started_at != identity or visual_lock(job) is None):
+                raise VisualWorkerLeaseLost()
+            try:
+                validate_visual_scope(job)
+            except ValueError as exc:
+                raise VisualWorkerLeaseLost() from exc
+            if job.status == 'stopping' and 'stopping' not in states:
+                raise VisualStopRequested()
+            if job.status not in states or (cursor is not None and job.last_file_id != cursor):
+                raise VisualWorkerLeaseLost()
+            return job
+
+        def heartbeat(job):
+            job.updated_at = job.heartbeat_at = datetime.utcnow()
+            job.lease_expires_at = job.heartbeat_at + timedelta(seconds=VISUAL_LEASE_SECONDS)
+
+        if token is None:
+            if not app.testing:
+                raise RuntimeError('El análisis visual requiere un intento registrado.')
+            begin_index_write()
+            pending = db.session.get(MultimediaVisualJob, job_id)
+            if pending is None or pending.status != 'pending' or pending.worker_pid or visual_lock(pending) is None:
+                db.session.rollback()
+                return
+            token = pending.scan_token
+            pending.worker_pid, pending.worker_process_started_at = pid, identity
+            db.session.commit()
 
         try:
-            discovered_directories = None
-            source_fields = (
-                job.discovery_root_id,
-                job.discovery_generation,
-                job.discovery_folder_id,
-            )
-            if any(value is not None for value in source_fields):
-                if any(value is None for value in source_fields):
-                    raise ValueError(
-                        'El origen de descubrimiento del trabajo está incompleto.'
-                    )
-                from app.services.multimedia_discovery_sources import (
-                    get_discovery_source_by_id,
-                )
-
-                source = get_discovery_source_by_id(*source_fields)
-                if normalize_path(Path(source['folder'].path)) != normalize_path(root):
-                    raise ValueError(
-                        'El origen del trabajo ya no coincide con su descubrimiento.'
-                    )
-                discovered_directories = source['paths']
+            job = owned(('pending',))
+            root = Path(job.root_path)
+            scope = job.discovery_root_id, job.discovery_generation, job.discovery_folder_id
+            selection = json.loads(job.selection_json) if job.selection_json else None
+            force = job.force_reanalysis
+            cursor = job.last_file_id
+            job.status, job.phase = 'running', 'preparing'
+            job.started_at = datetime.utcnow()
+            heartbeat(job)
+            db.session.commit()
+            record_worker_event('visual', job_id, 'started', 'preparing')
+            directories = None
+            if any(value is not None for value in scope):
+                from app.services.multimedia_discovery_sources import get_discovery_source_by_id
+                directories = get_discovery_source_by_id(*scope)['paths']
+            db.session.rollback()
             root = normalize_root(str(root))
-            job.phase = 'visual_analysis'
-            job.heartbeat_at = datetime.utcnow()
-            db.session.commit()
-            record_worker_event('visual', job_id, 'phase', 'visual_analysis')
-            while True:
-                _require_lease(job_id, scan_token)
-                rows = _candidate_query(
-                    normalize_path(root),
-                    selection,
-                    discovered_directories,
-                ).filter(
-                    MultimediaFile.id > job.last_file_id
-                ).order_by(MultimediaFile.id).limit(batch_size).all()
-                if not rows:
-                    break
-
-                for record in rows:
-                    current_job = _require_lease(job_id, scan_token)
-                    file_path = Path(record.path)
-                    current_job.current_item = record.path
-                    current_job.phase = 'analyzing_image'
-                    current_job.heartbeat_at = datetime.utcnow()
-                    db.session.commit()
-                    if current_job.files_processed + current_job.files_skipped == 0:
-                        record_worker_event(
-                            'visual',
-                            job_id,
-                            'item_started',
-                            'analyzing_image',
-                            item=record.path,
-                        )
-                    try:
-                        if not file_path.is_absolute():
-                            raise ValueError('La ruta del inventario no es absoluta.')
-                        validate_image_path(root, file_path)
-
-                        initial_stat = file_path.stat()
-                        initial_signature = signature_token(initial_stat)
-                        if (
-                            not force_reanalysis
-                            and record.visual_status == 'indexed'
-                            and record.visual_algorithm_version == VISUAL_HASH_VERSION
-                            and record.visual_signature == initial_signature
-                            and record.visual_phash
-                            and record.visual_dhash
-                        ):
-                            current_job.files_skipped += 1
-                        else:
-                            phash, dhash, analyzed_signature = compute_visual_hashes(
-                                root,
-                                file_path,
-                                max_pixels=int(app.config.get(
-                                    'VISUAL_MAX_IMAGE_PIXELS',
-                                    40000000,
-                                )),
-                            )
-                            _require_lease(job_id, scan_token)
-                            final_stat = file_path.stat()
-                            if (
-                                stat_signature(initial_stat) != stat_signature(final_stat)
-                                or analyzed_signature != signature_token(final_stat)
-                            ):
-                                raise OSError(
-                                    'El archivo cambió durante el análisis visual.'
-                                )
-                            record.visual_phash = phash
-                            record.visual_dhash = dhash
-                            record.visual_algorithm_version = VISUAL_HASH_VERSION
-                            record.visual_status = 'indexed'
-                            record.visual_analyzed_at = datetime.utcnow()
-                            record.visual_signature = analyzed_signature
-                            record.visual_error = None
-                            current_job.files_processed += 1
-                    except VisualWorkerLeaseLost:
-                        raise
-                    except Exception as exc:
-                        _require_lease(job_id, scan_token)
-                        _record_failure(record, exc, root)
-                        current_job.files_with_errors += 1
-                        current_job.error_message = _safe_error(
-                            exc,
-                            file_path,
-                            root,
-                        )
-                        logger.warning(
-                            'No se pudo analizar visualmente %s: %s',
-                            record.filename,
-                            current_job.error_message,
-                        )
-
-                    current_job = _require_lease(job_id, scan_token)
-                    current_job.last_file_id = record.id
-                    current_job.last_filename = record.filename
-                    current_job.current_item = None
-                    current_job.phase = 'checkpoint'
-                    current_job.updated_at = datetime.utcnow()
-                    current_job.heartbeat_at = current_job.updated_at
-                    current_job.checkpoint_at = current_job.updated_at
-                    current_job.lease_expires_at = (
-                        current_job.updated_at
-                        + timedelta(seconds=VISUAL_LEASE_SECONDS)
-                    )
-                    db.session.commit()
-                    if (
-                        current_job.files_processed + current_job.files_skipped
-                        == 1
-                        or record.id % 25 == 0
-                    ):
-                        record_worker_event(
-                            'visual',
-                            job_id,
-                            'checkpoint',
-                            'checkpoint',
-                            item=record.path,
-                            message='{} elementos completados'.format(
-                                current_job.files_processed
-                                + current_job.files_skipped
-                            ),
-                        )
-                    job.last_file_id = record.id
-
-            current_job = _require_lease(job_id, scan_token)
-            current_job.phase = 'finalizing'
-            current_job.heartbeat_at = datetime.utcnow()
-            db.session.commit()
-            record_worker_event('visual', job_id, 'phase', 'finalizing')
-            current_job.status = (
-                'completed_with_errors'
-                if current_job.files_with_errors
-                else 'completed'
+            candidates, reusable = _candidate_query(
+                normalize_path(root), selection, directories, scope[0], scope[1], force,
             )
-            current_job.active_lock = None
-            current_job.lease_expires_at = None
-            current_job.finished_at = datetime.utcnow()
-            current_job.updated_at = current_job.finished_at
-            current_job.phase = 'completed'
-            current_job.current_item = None
-            current_job.heartbeat_at = current_job.finished_at
-            current_job.checkpoint_at = current_job.finished_at
-            current_job.worker_pid = None
-            release_operation_lock(scan_token)
+            # A resumed job may predate the bulk reuse count. Count the confirmed
+            # prefix once and add only cached rows beyond its persistent cursor.
+            pending_ids = []
+            total = 0
+            for ident, cached in candidates.with_entities(
+                MultimediaFile.id, reusable,
+            ).order_by(MultimediaFile.id).yield_per(4096):
+                total += 1
+                if ident > cursor and not cached:
+                    pending_ids.append(ident)
+            db.session.rollback()
+            job = owned(cursor=cursor)
+            skipped = total - len(pending_ids) - job.files_processed - job.files_with_errors
+            if total != job.files_total or skipped < 0:
+                raise ValueError('Ha cambiado el conjunto de imágenes del análisis visual.')
+            job.files_skipped = skipped
+            heartbeat(job)
+            db.session.commit()
+            batch_size = max(1, int(app.config.get('VISUAL_JOB_BATCH_SIZE', 25)))
+            for offset in range(0, len(pending_ids), batch_size):
+                for file_id in pending_ids[offset:offset + batch_size]:
+                    job = owned(cursor=cursor)
+                    record = db.session.get(MultimediaFile, file_id)
+                    path = Path(record.path)
+                    expected = record.size_bytes, record.mtime_ns
+                    previous = (record.visual_status, record.visual_algorithm_version,
+                                record.visual_signature, record.visual_phash, record.visual_dhash)
+                    job.current_item, job.phase = str(path), 'analyzing_image'
+                    heartbeat(job)
+                    db.session.commit()
+                    failure = result = None
+                    try:
+                        validate_image_path(root, path)
+                        initial = path.stat()
+                        if scope[0] is not None and expected != (initial.st_size, initial.st_mtime_ns):
+                            raise OSError('El archivo cambió desde el inventario. Actualiza el inventario y SHA-256.')
+                        if (scope[0] is not None or force or previous[:3] != ('indexed', VISUAL_HASH_VERSION, signature_token(initial))
+                                or not all(previous[3:])):
+                            result = compute_visual_hashes(root, path, max_pixels=int(
+                                app.config.get('VISUAL_MAX_IMAGE_PIXELS', 40000000)))
+                            final = path.stat()
+                            if stat_signature(initial) != stat_signature(final) or result[2] != signature_token(final):
+                                raise OSError('El archivo cambió durante el análisis visual.')
+                    except Exception as exc:
+                        failure = exc
+                    job = owned(cursor=cursor)
+                    record = db.session.get(MultimediaFile, file_id)
+                    if failure is not None:
+                        _record_failure(record, failure, root)
+                        job.files_with_errors += 1
+                        job.error_message = _safe_error(failure, path, root)
+                    elif result is None:
+                        job.files_skipped += 1
+                    else:
+                        record.visual_phash, record.visual_dhash, record.visual_signature = result
+                        record.visual_algorithm_version = VISUAL_HASH_VERSION
+                        record.visual_status = 'indexed'
+                        record.visual_analyzed_at = datetime.utcnow()
+                        record.visual_error = None
+                        job.files_processed += 1
+                    cursor = job.last_file_id = file_id
+                    job.last_filename = record.filename
+                    job.current_item, job.phase = None, 'checkpoint'
+                    heartbeat(job)
+                    job.checkpoint_at = job.heartbeat_at
+                    db.session.commit()
+            job = owned(cursor=cursor)
+            if job.files_processed + job.files_skipped + job.files_with_errors != job.files_total:
+                raise ValueError('El análisis visual no cubre todas las imágenes previstas.')
+            status = 'completed_with_errors' if job.files_with_errors else 'completed'
+            finish_visual_attempt(job, status, 'completed', job.error_message)
             db.session.commit()
             record_worker_event('visual', job_id, 'completed', 'completed')
-        except VisualWorkerLeaseLost as exc:
+        except VisualWorkerLeaseLost:
             db.session.rollback()
-            logger.info('Se detuvo el análisis visual %s: %s', job_id, exc)
         except Exception as exc:
-            record_worker_event(
-                'visual',
-                job_id,
-                'error',
-                'worker_exception',
-                message=traceback.format_exc()[-12000:],
-            )
             db.session.rollback()
-            logger.exception('Error ejecutando el análisis visual %s', job_id)
-            failed_job = MultimediaVisualJob.query.get(job_id)
-            if (
-                failed_job
-                and failed_job.status == 'running'
-                and failed_job.scan_token == scan_token
-            ):
-                failed_job.status = 'failed'
-                failed_job.active_lock = None
-                failed_job.lease_expires_at = None
-                failed_job.finished_at = datetime.utcnow()
-                failed_job.updated_at = failed_job.finished_at
-                failed_job.phase = 'failed'
-                failed_job.heartbeat_at = failed_job.finished_at
-                failed_job.worker_pid = None
-                failed_job.error_message = _safe_error(exc, root, root)
-                release_operation_lock(scan_token)
+            try:
+                job = owned(('running', 'stopping'))
+                stopped = job.status == 'stopping'
+                error = describe_error(exc, job.phase)
+                message = f"{error['exception']}: {error['message']}"
+                if error['sqlite_name']:
+                    message += f" ({error['sqlite_name']})"
+                finish_visual_attempt(job, 'stopped' if stopped else 'failed',
+                                      'stopped' if stopped else 'worker_exception',
+                                      None if stopped else message)
                 db.session.commit()
-                record_worker_event(
-                    'visual',
-                    job_id,
-                    'error',
-                    'failed',
-                    item=failed_job.current_item,
-                    message=failed_job.error_message,
-                )
+                if not stopped:
+                    record_worker_event('visual', job_id, 'error', error['phase'], message=message)
+            except VisualWorkerLeaseLost:
+                db.session.rollback()
 
 
-def start_visual_thread(app, job_id: int) -> None:
-    with _worker_registry_lock:
-        if job_id in _active_worker_ids:
-            return
-        _active_worker_ids.add(job_id)
-
-    def run_registered_worker():
-        try:
-            run_visual_job(app, job_id)
-        finally:
-            with _worker_registry_lock:
-                _active_worker_ids.discard(job_id)
-        from app.services.multimedia_automatic_sha import recover_automatic_sha
-        with app.app_context():
-            recover_automatic_sha(app)
-
-    worker = threading.Thread(
-        target=run_registered_worker,
-        name='multimedia-visual-{}'.format(job_id),
-        daemon=True,
-    )
-    try:
-        worker.start()
-    except Exception:
-        with _worker_registry_lock:
-            _active_worker_ids.discard(job_id)
-        raise
+def start_visual_thread(app, job_id):
+    """Compatibility entry point; launches the dedicated visual process."""
+    from app.services.multimedia_index_worker import start_index_process
+    start_index_process(app, job_id, kind='visual')

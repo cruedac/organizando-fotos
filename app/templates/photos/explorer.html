@@ -1,0 +1,139 @@
+{% extends 'base.html' %}
+{% block title %}Explorador multimedia{% endblock %}
+{% block main_class %}container-fluid mt-2 px-3 px-xl-4{% endblock %}
+{% block styles %}
+<link rel="stylesheet" href="{{ url_for('static', filename='css/multimedia_explorer.css') }}">
+{% endblock %}
+{% block content %}
+<div id="multimedia-explorer" data-roots-url="{{ url_for('photos.multimedia_explorer.roots') }}"
+     data-duplicates-url="{{ url_for('photos.duplicate_review_page') }}">
+    <header class="explorer-header">
+        <h1 class="h2">Explorador multimedia</h1>
+        <nav class="explorer-links" aria-label="Multimedia">
+            <button type="button" class="btn btn-sm btn-outline-secondary" id="explorer-toggle-tree"
+                    aria-controls="explorer-sidebar" aria-expanded="true">Ocultar árbol</button>
+            <a id="explorer-inventory" href="{{ url_for('photos.inventory_dashboard') }}">Inventario multimedia</a>
+            <a href="{{ url_for('photos.duplicate_review_page') }}">Duplicados multimedia</a>
+        </nav>
+    </header>
+    <div id="explorer-notice" class="explorer-notice" role="status" hidden></div>
+    <noscript><p>Activa JavaScript para consultar las carpetas y los archivos.</p></noscript>
+    <div class="explorer-layout">
+        <aside id="explorer-sidebar" class="card explorer-sidebar" aria-labelledby="explorer-roots-title">
+            <div class="card-header"><h2 class="h5 mb-0" id="explorer-roots-title">Raíces y carpetas</h2></div>
+            <div class="card-body" tabindex="0" role="region" aria-label="Árbol de carpetas">
+                <div id="explorer-root-status" role="status">Cargando raíces…</div>
+                <button id="explorer-root-retry" type="button" class="btn btn-sm btn-outline-primary mt-2" hidden>Volver a consultar raíces</button>
+                <ul id="explorer-roots" class="explorer-tree" aria-label="Raíces registradas"></ul>
+            </div>
+        </aside>
+        <div id="explorer-divider" class="explorer-divider" role="separator" tabindex="0"
+             aria-label="Ancho del árbol de carpetas" aria-orientation="vertical"
+             aria-controls="explorer-sidebar" aria-valuemin="180" aria-valuemax="520" aria-valuenow="280"></div>
+        <div class="explorer-content">
+            <section class="card" aria-labelledby="explorer-folder-title">
+                <div class="card-body explorer-summary-card">
+                    <nav aria-label="Ruta de la carpeta">
+                        <ol id="explorer-breadcrumbs" class="breadcrumb mb-2"></ol>
+                    </nav>
+                    <div class="d-flex align-items-center gap-2 mb-1">
+                        <h2 class="h5 mb-0" id="explorer-folder-title">Resumen de carpeta</h2>
+                        <button type="button" class="btn btn-sm btn-outline-primary" id="explorer-toggle-gallery"
+                                aria-pressed="false" aria-controls="explorer-gallery explorer-table-wrap" disabled>Ver miniaturas</button>
+                    </div>
+                    <div id="explorer-summary-status" role="status">Selecciona una carpeta.</div>
+                    <button id="explorer-summary-retry" type="button" class="btn btn-sm btn-outline-primary mt-2" hidden>Volver a consultar resumen</button>
+                    <div id="explorer-summary"></div>
+                    <details id="explorer-summary-details" hidden>
+                        <summary>
+                            <span class="explorer-show-detail">Mostrar resumen detallado</span>
+                            <span class="explorer-hide-detail">Ocultar resumen detallado</span>
+                        </summary>
+                        <div id="explorer-summary-full" tabindex="0" role="region" aria-label="Resumen detallado"></div>
+                    </details>
+                </div>
+            </section>
+            <section class="card explorer-files-card" aria-labelledby="explorer-files-title">
+                <div class="card-header explorer-toolbar">
+                    <h2 class="h5 mb-0" id="explorer-files-title">Archivos</h2>
+                    <div class="form-check">
+                        <input id="explorer-descendants" type="checkbox" class="form-check-input" disabled>
+                        <label for="explorer-descendants" class="form-check-label">Incluir subcarpetas</label>
+                    </div>
+                </div>
+                <div class="card-body explorer-files-body">
+                    <div id="explorer-files-status" role="status">Selecciona una carpeta.</div>
+                    <div id="explorer-gallery" hidden></div>
+                    <button id="explorer-files-retry" type="button" class="btn btn-sm btn-outline-primary mt-2" hidden>Volver a consultar archivos</button>
+                    <div id="explorer-table-wrap" class="table-responsive" tabindex="0" role="region" aria-label="Listado de archivos" hidden>
+                        <table class="table table-sm table-hover align-middle explorer-table">
+                            <thead><tr>
+                                <th scope="col">Nombre</th><th scope="col">Ext.</th><th scope="col">Tipo</th>
+                                <th scope="col">Tamaño</th><th scope="col">Modificación</th><th scope="col">Captura</th>
+                                <th scope="col">Dimensiones</th><th scope="col">SHA-256</th>
+                                <th scope="col">Metadatos</th><th scope="col">Visual</th><th scope="col">Ubicación</th>
+                            </tr></thead>
+                            <tbody id="explorer-files"></tbody>
+                        </table>
+                    </div>
+                    <nav id="explorer-pagination" class="explorer-toolbar mt-2" aria-label="Paginación de archivos" hidden>
+                        <button id="explorer-prev" type="button" class="btn btn-sm btn-outline-primary">Anterior</button>
+                        <span id="explorer-page" aria-live="polite"></span>
+                        <button id="explorer-next" type="button" class="btn btn-sm btn-outline-primary">Siguiente</button>
+                    </nav>
+                </div>
+            </section>
+            <section class="card explorer-selection-card" aria-labelledby="explorer-selection-title">
+                <div class="card-body">
+                    <h2 class="h5" id="explorer-selection-title">Archivo seleccionado</h2>
+                    <div id="explorer-selection" role="status">Selecciona un archivo del listado.</div>
+                    <button id="explorer-selection-retry" type="button" class="btn btn-sm btn-outline-primary mt-2" hidden>Volver a consultar archivo</button>
+                </div>
+            </section>
+        </div>
+    </div>
+    <dialog id="explorer-analysis" aria-labelledby="explorer-analysis-title" class="rounded border">
+        <h2 class="h5" id="explorer-analysis-title">Calcular o recalcular</h2>
+        <p id="explorer-analysis-path" class="text-break mb-1"></p>
+        <p id="explorer-analysis-scope" class="small"></p>
+        <form id="explorer-analysis-form">
+            <fieldset>
+                <label for="explorer-process" class="form-label">Proceso</label>
+                <select id="explorer-process" class="form-select mb-3">
+                    <option value="force_rehash" data-url="{{ url_for('photos.start_multimedia_index') }}">SHA-256</option>
+                    <option value="force" data-url="{{ url_for('photos.start_multimedia_metadata') }}">Metadatos EXIF</option>
+                    {% if config.get('VISUAL_ANALYSIS_ENABLED', true) %}
+                    <option value="force_reanalysis" data-url="{{ url_for('photos.start_visual_analysis') }}">Análisis visual</option>
+                    {% endif %}
+                </select>
+                <label for="explorer-mode" class="form-label">Modo</label>
+                <select id="explorer-mode" class="form-select">
+                    <option value="pending">Calcular solo lo pendiente o desactualizado</option>
+                    <option value="force">Recalcular todo, incluidos los resultados vigentes</option>
+                </select>
+                <p id="explorer-analysis-note" class="small mt-2"></p>
+                <label id="explorer-confirm-tree" class="mb-3">
+                    <input type="checkbox" id="explorer-tree-consent"> Incluir también las subcarpetas en este trabajo
+                </label>
+                <div><button class="btn btn-primary" id="explorer-start-analysis" type="submit">Calcular pendientes</button></div>
+            </fieldset>
+        </form>
+        <p id="explorer-analysis-status" class="mt-2 text-break" role="status"></p>
+        <form method="dialog" class="d-flex justify-content-between align-items-center gap-2">
+            <a id="explorer-jobs">Ver trabajos</a>
+            <button class="btn btn-outline-secondary">Cerrar</button>
+        </form>
+    </dialog>
+    <dialog id="explorer-viewer" aria-labelledby="explorer-viewer-name">
+        <div class="d-flex align-items-center gap-2 p-2">
+            <strong id="explorer-viewer-name" class="text-break me-auto"></strong>
+            <button type="button" id="explorer-zoom" class="btn btn-sm btn-outline-light text-nowrap">Tamaño real</button>
+            <form method="dialog"><button class="btn btn-sm btn-light">Cerrar</button></form>
+        </div>
+        <div id="explorer-original"></div>
+    </dialog>
+</div>
+{% endblock %}
+{% block scripts %}
+<script src="{{ url_for('static', filename='js/multimedia_explorer.js') }}" defer></script>
+{% endblock %}

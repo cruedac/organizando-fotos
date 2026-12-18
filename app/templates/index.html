@@ -2,57 +2,40 @@
 
 {% block title %}Inicio - Organizador Multimedia{% endblock %}
 
+{% block styles %}
+<link rel="stylesheet" href="{{ url_for('static', filename='css/home.css') }}">
+{% endblock %}
+
 {% block content %}
-<div class="row justify-content-center">
-    <div class="col-lg-8">
-        <div class="card shadow-sm">
-            <div class="card-body text-center">
-                <h2 class="card-title mb-3">Bienvenido al Organizador Multimedia</h2>
-                <p class="text-muted mb-4">
-                    Gestiona tus fotos, videos y configuraciones desde un único lugar. Usa el menú superior para acceder a cada módulo.
-                </p>
-
-                <div class="row g-3">
-                    <div class="col-md-4">
-                        <div class="border rounded p-3 h-100">
-                            <h5>Fotos</h5>
-                            <p class="small text-muted">Analiza tus carpetas para conocer cuántos archivos multimedia tienes y su distribución por tipo.</p>
-                            <a class="btn btn-primary" href="{{ url_for('photos.hub') }}">
-                                Ir a Centro de Fotos
-                            </a>
-                        </div>
-                    </div>
-                    <div class="col-md-4">
-                        <div class="border rounded p-3 h-100">
-                            <h5>Videos</h5>
-                            <p class="small text-muted">Consulta y administra tu catálogo de videos importados desde las cintas legacy.</p>
-                            <a class="btn btn-outline-primary" href="{{ url_for('videos.index') }}">
-                                Abrir módulo de Videos
-                            </a>
-                        </div>
-                    </div>
-                    <div class="col-md-4">
-                        <div class="border rounded p-3 h-100">
-                            <h5>Utilidades</h5>
-                            <p class="small text-muted">Accede a herramientas adicionales como análisis de archivos individuales y exportación de datos.</p>
-                            <a class="btn btn-outline-secondary" href="{{ url_for('main.utilities') }}">
-                                Abrir Utilidades
-                            </a>
-                        </div>
-                    </div>
-                </div>
-
-                <div class="mt-4">
-                    <h5>Mantenimiento</h5>
-                    <p class="small text-muted">Actualiza tipos de archivos, tablas dinámicas y otras configuraciones del sistema.</p>
-                    <a class="btn btn-outline-secondary" href="{{ url_for('maintenance.index') }}">
-                        Ir a Mantenimiento
-                    </a>
-                </div>
-            </div>
+<div class="home mx-auto pb-4">
+    <h1 class="h3 mb-4">Organizador Multimedia</h1>
+    <a class="home-feature" href="{{ url_for('photos.explorer_page') }}">
+        <div>
+            <h2 class="h3 fw-bold">Explorador multimedia</h2>
+            <p class="mb-4">Recorre tus carpetas y consulta las fotos y vídeos del inventario.</p>
+            <span class="home-action">Abrir explorador <i class="bi bi-arrow-right ms-2" aria-hidden="true"></i></span>
         </div>
+        <i class="bi bi-folder2-open home-folder" aria-hidden="true"></i>
+    </a>
+
+    <div class="row row-cols-1 row-cols-md-2 g-3 mt-0">
+        {% for endpoint, icon, title, description in [
+            ('photos.hub', 'images', 'Centro de Fotos', 'Analiza carpetas y revisa el inventario multimedia.'),
+            ('videos.index', 'film', 'Vídeos', 'Consulta el catálogo de vídeos importados de cintas.'),
+            ('main.utilities', 'tools', 'Utilidades', 'Analiza archivos individuales y exporta datos.'),
+            ('maintenance.index', 'gear', 'Mantenimiento', 'Configura los tipos de archivo y administra las tablas.')
+        ] %}
+        <div class="col">
+            <a class="home-module h-100" href="{{ url_for(endpoint) }}">
+                <i class="bi bi-{{ icon }} home-icon" aria-hidden="true"></i>
+                <div>
+                    <h2 class="h5 mb-1">{{ title }}</h2>
+                    <p class="small mb-0">{{ description }}</p>
+                </div>
+                <i class="bi bi-chevron-right ms-auto" aria-hidden="true"></i>
+            </a>
+        </div>
+        {% endfor %}
     </div>
 </div>
 {% endblock %}
-
-{% block scripts %}{% endblock %}

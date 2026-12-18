@@ -12,6 +12,7 @@
     
     <!-- Custom CSS -->
     <link href="{{ url_for('static', filename='css/style.css') }}" rel="stylesheet">
+    {% block styles %}{% endblock %}
 </head>
 <body>
     <nav class="navbar navbar-expand-lg navbar-dark bg-dark">
@@ -34,6 +35,8 @@
                             <li><a class="dropdown-item" href="{{ url_for('photos.hub') }}">Centro de Fotos</a></li>
                             <li><a class="dropdown-item" href="{{ url_for('main.photos') }}">Analizar contenido</a></li>
                             <li><a class="dropdown-item" href="{{ url_for('photos.inventory_dashboard') }}">Inventario multimedia</a></li>
+                            <li><a class="dropdown-item" href="{{ url_for('photos.explorer_page') }}"{% if request.endpoint == 'photos.explorer_page' %} aria-current="page"{% endif %}>Explorador multimedia</a></li>
+                            <li><a class="dropdown-item" href="{{ url_for('photos.duplicate_review_page') }}">Duplicados multimedia</a></li>
                             <li><a class="dropdown-item" href="{{ url_for('photos.scan_summary') }}">Resumen de Archivos Multimedia</a></li>
                         </ul>
                     </li>
@@ -51,7 +54,7 @@
         </div>
     </nav>
 
-    <main class="container mt-4">
+    <main class="{% block main_class %}container mt-4{% endblock %}">
         {% block content %}{% endblock %}
     </main>
 

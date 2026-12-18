@@ -8,6 +8,7 @@
         <div>
             <h1>Detalle del escaneo</h1>
             <p class="mb-0"><strong>Carpeta principal:</strong> {{ summary.path }}</p>
+            <a class="btn btn-sm btn-outline-primary mt-2" href="{{ url_for('photos.duplicate_review_page', reference='summary-' ~ summary.id) }}">Buscar duplicados en la carpeta principal</a>
         </div>
         <a href="{{ url_for('photos.scan_summary') }}" class="btn btn-outline-secondary">
             Volver a los resúmenes
@@ -17,6 +18,10 @@
     <div class="card">
         <div class="card-header">
             Carpetas incluidas en el escaneo de la carpeta principal
+            <div class="small mt-1" data-scan-inventory="{{ url_for('photos.multimedia_explorer.scan_inventory', summary_id=summary.id) }}">
+                Inventario actual de cada carpeta, sin subcarpetas. EXIF incluye archivos revisados sin metadatos.
+                El análisis visual cuenta imágenes con SHA-256 vigente.
+            </div>
         </div>
         <div class="card-body p-0">
             <div class="table-responsive">
@@ -39,6 +44,7 @@
                         <tr>
                             <td class="text-break" style="padding-left: {{ 0.5 + depth * 1.25 }}rem;">
                                 {{ scan.path }}
+                                <div class="small mt-1" data-scan-id="{{ scan.id }}">Consultando inventario…</div>
                             </td>
                             <td class="text-break">{{ scan.parent_path or 'Sin carpeta superior' }}</td>
                             <td>{{ scan.num_images or 0 }}</td>
@@ -61,6 +67,7 @@
                                 {% endif %}
                             </td>
                             <td>
+                                <a class="btn btn-sm btn-outline-primary mb-1" href="{{ url_for('photos.duplicate_review_page', reference='scan-' ~ scan.id) }}">Buscar duplicados</a>
                                 {% if has_media_files %}
                                 <a
                                     class="btn btn-sm btn-outline-primary"
@@ -80,4 +87,8 @@
         </div>
     </div>
 </div>
+{% endblock %}
+
+{% block scripts %}
+<script defer src="{{ url_for('static', filename='js/scan_inventory.js') }}"></script>
 {% endblock %}

@@ -1,6 +1,5 @@
 import os
 import tempfile
-import threading
 import unittest
 from datetime import datetime, timedelta
 from logging.handlers import RotatingFileHandler
@@ -25,7 +24,6 @@ from app.services.multimedia_folder_discovery import register_discovery_root
 from app.services.multimedia_indexer import (
     create_index_job,
     recover_expired_index_jobs,
-    start_index_thread,
 )
 from app.services.multimedia_discovery_sources import get_discovery_source
 from app.services.visual_indexer import create_visual_job
@@ -250,7 +248,7 @@ class MultimediaDashboardTestCase(unittest.TestCase):
         image_path = self.root / 'sample.jpg'
         Image.new('RGB', (12, 12), 'blue').save(image_path)
         self._complete_discovery(include_subfolders=False)
-        with patch('app.routes.photos.start_index_thread') as start_worker:
+        with patch('app.routes.photos.start_index_process') as start_worker:
             response = self.client.post(
                 '/photos/api/inventory/jobs',
                 json={
@@ -349,7 +347,7 @@ class MultimediaDashboardTestCase(unittest.TestCase):
             db.session.commit()
             job_id = job.id
             with patch(
-                'app.services.multimedia_indexer.is_index_worker_active',
+                'app.services.multimedia_index_jobs.index_worker_state',
                 return_value=True,
             ):
                 running = _job_result(job, 'inventory', job.root_path)
@@ -357,7 +355,7 @@ class MultimediaDashboardTestCase(unittest.TestCase):
             job.heartbeat_at = now
             db.session.commit()
             with patch(
-                'app.services.multimedia_indexer.is_index_worker_active',
+                'app.services.multimedia_index_jobs.index_worker_state',
                 return_value=True,
             ):
                 stalled = _job_result(job, 'inventory', job.root_path)
@@ -392,8 +390,8 @@ class MultimediaDashboardTestCase(unittest.TestCase):
             db.session.commit()
             job_id = job.id
             with patch(
-                'app.services.multimedia_indexer._active_worker_ids',
-                set(),
+                'app.services.multimedia_index_jobs.process_is_running',
+                return_value=False,
             ):
                 recovered = recover_expired_index_jobs()
             persisted = MultimediaIndexJob.query.get(job_id)
@@ -404,7 +402,7 @@ class MultimediaDashboardTestCase(unittest.TestCase):
         self.assertEqual(payload['status'], 'worker_lost')
         self.assertEqual(payload['files_processed'], 11)
         self.assertEqual(payload['files_skipped'], 2)
-        self.assertEqual(payload['current_item'], str(self.root / 'interrupted.jpg'))
+        self.assertIsNone(payload['current_item'])
         self.assertTrue(payload['resumable'])
 
     def test_worker_activity_endpoint_returns_disk_log_without_job_query(self):
@@ -529,7 +527,7 @@ class MultimediaDashboardTestCase(unittest.TestCase):
             os.path.normpath(str(self.root / 'child'))
         ))
 
-        with patch('app.routes.photos.start_index_thread') as start_worker:
+        with patch('app.routes.photos.start_index_process') as start_worker:
             response = self.client.post(
                 '/photos/api/inventory/jobs',
                 json={
@@ -639,7 +637,7 @@ class MultimediaDashboardTestCase(unittest.TestCase):
             job_id = job.id
             db.session.commit()
 
-        with patch('app.routes.photos.start_index_thread') as start_worker:
+        with patch('app.routes.photos.start_index_process') as start_worker:
             response = self.client.post(
                 '/photos/api/inventory/dashboard/jobs/inventory/{}/resume'.format(job_id)
             )
@@ -732,36 +730,13 @@ class MultimediaDashboardTestCase(unittest.TestCase):
                 discovery_generation=source['job'].generation,
                 discovery_folder_id=source['folder'].id,
             )
-            job_id = job.id
         self._record('indexed.jpg')
-        started = threading.Event()
-        release = threading.Event()
-        finished = threading.Event()
-
-        def blocked_indexer(app, index_job_id):
-            started.set()
-            release.wait(2)
-            finished.set()
-
-        try:
-            with patch(
-                'app.services.multimedia_indexer.run_index_job',
-                side_effect=blocked_indexer,
-            ):
-                start_index_thread(self.app, job_id)
-                self.assertTrue(started.wait(2))
-                response = self.client.post(
-                    '/photos/api/inventory/visual/jobs',
-                    json={'root_id': self.root_id, 'relative_path': ''},
-                )
-                self.assertEqual(response.status_code, 409)
-                with self.app.app_context():
-                    with self.assertRaises(RuntimeError):
-                        create_visual_job(
-                            self.root.resolve(),
-                            operation_root=self.root.resolve(),
-                        )
-                    self.assertEqual(MultimediaVisualJob.query.count(), 0)
-        finally:
-            release.set()
-            self.assertTrue(finished.wait(2))
+        response = self.client.post(
+            '/photos/api/inventory/visual/jobs',
+            json={'root_id': self.root_id, 'relative_path': ''},
+        )
+        self.assertEqual(response.status_code, 409)
+        with self.app.app_context():
+            with self.assertRaises(RuntimeError):
+                create_visual_job(self.root.resolve(), operation_root=self.root.resolve())
+            self.assertEqual(MultimediaVisualJob.query.count(), 0)

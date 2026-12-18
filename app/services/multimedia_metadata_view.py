@@ -12,7 +12,7 @@ from app.models.multimedia import (
     MultimediaMetadataJob, MultimediaOperationLock, MultimediaRoot,
 )
 from app.services.multimedia_metadata import PROFILE_VERSION
-from app.services.multimedia_metadata_jobs import ACTIVE, recover_metadata_jobs, serialize_metadata_job
+from app.services.multimedia_metadata_jobs import ACTIVE, serialize_metadata_job
 from app.services.multimedia_operation_lock import paths_overlap
 
 PAGE_SIZE = 20
@@ -22,19 +22,25 @@ STATUS_LABELS = {
 }
 
 
-def _result_query():
-    file = MultimediaDiscoveredFile
+def metadata_state(file, incompatible=False):
     metadata = MultimediaMetadata
-    state = case(
+    return case(
+        (file.media_type.is_(None), 'not_applicable'),
         (metadata.id.is_(None), 'pending'),
         (or_(metadata.status == 'outdated', metadata.profile_version != PROFILE_VERSION,
-             metadata.size_bytes != file.size_bytes, metadata.mtime_ns != file.mtime_ns), 'outdated'),
+             metadata.size_bytes != file.size_bytes, metadata.mtime_ns != file.mtime_ns,
+             incompatible), 'outdated'),
         (metadata.status == 'processed', 'current'),
         (metadata.status == 'no_metadata', 'no_metadata'),
         (metadata.status == 'error', 'error'),
         else_='pending',
-    )
-    state = state.label('state')
+    ).label('state')
+
+
+def _result_query():
+    file = MultimediaDiscoveredFile
+    metadata = MultimediaMetadata
+    state = metadata_state(file)
     query = db.session.query(file, metadata, state).outerjoin(
         metadata, and_(metadata.path == file.path, metadata.origin == 'embedded'),
     ).filter(file.media_type.isnot(None))
@@ -71,7 +77,7 @@ def _exiftool_available():
         return False
 
 
-def metadata_overview(source, page):
+def metadata_overview(source, page, *, totals=None, scoped_folders=None):
     root, discovery, folder = (source[key] for key in ('root', 'job', 'folder'))
     scope = select(MultimediaFolder.id).where(MultimediaFolder.id == folder.id).cte(
         'metadata_scope', recursive=True,
@@ -87,22 +93,26 @@ def metadata_overview(source, page):
     query, state = _result_query()
     query = query.filter(
         file.root_id == root.id, file.discovery_generation == discovery.generation,
-        file.folder_id.in_(select(scope.c.id)),
+        file.folder_id.in_(scoped_folders if scoped_folders is not None else select(scope.c.id)),
     )
-    registered = MultimediaMetadata.processed_at
-    groups = query.with_entities(state, func.count(), func.max(registered)).group_by(state).all()
-    counts = dict.fromkeys(STATUS_LABELS, 0)
-    for key, count, _ in groups:
-        counts[key] = count
-    last = max((stamp for _, _, stamp in groups if stamp is not None), default=None)
+    if totals is None:
+        registered = MultimediaMetadata.processed_at
+        groups = query.with_entities(state, func.count(), func.max(registered)).group_by(state).all()
+        counts = dict.fromkeys(STATUS_LABELS, 0)
+        for key, count, _ in groups:
+            counts[key] = count
+        last = max((stamp for _, _, stamp in groups if stamp is not None), default=None)
+    else:
+        counts = {key: totals['coverage']['metadata'][key] for key in STATUS_LABELS}
+        last = totals['metadata_last_processed']
     total = sum(counts.values())
     pages = max(1, (total + PAGE_SIZE - 1) // PAGE_SIZE)
     page = min(page, pages)
+    order = (file.folder_id, file.id) if scoped_folders is not None else (file.id,)
     files = query.with_entities(file.id, file.filename, file.relative_path, state).order_by(
-        file.id,
+        *order,
     ).offset((page - 1) * PAGE_SIZE).limit(PAGE_SIZE).all()
 
-    recover_metadata_jobs()
     job = MultimediaMetadataJob.query.filter_by(
         discovery_root_id=root.id, discovery_generation=discovery.generation,
         discovery_folder_id=folder.id,

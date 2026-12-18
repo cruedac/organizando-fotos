@@ -40,11 +40,12 @@
                                 <tr>
                                     <td>{{ table.name }}</td>
                                     <td>{{ table.description or '' }}</td>
-                                    <td>{{ table.fields|length }}</td>
+                                    <td>{{ table.field_count }}</td>
                                     <td>{{ table.record_count }}</td>
-                                    <td>{{ table.created_at.strftime('%Y-%m-%d %H:%M') }}</td>
+                                    <td>{{ table.created_at.strftime('%Y-%m-%d %H:%M') if table.created_at else '?' }}</td>
                                     <td>
                                         <div class="btn-group" role="group">
+                                            {% if table.id is not none %}
                                             <a href="{{ url_for('tables.manage_records', table_id=table.id) }}"
                                                class="btn btn-sm btn-outline-success">
                                                 Registros
@@ -61,6 +62,10 @@
                                                     Eliminar
                                                 </button>
                                             </form>
+                                            {% else %}
+                                            <a href="{{ url_for('maintenance.view_table', table_name=table.name) }}"
+                                               class="btn btn-sm btn-outline-secondary">Ver registros</a>
+                                            {% endif %}
                                         </div>
                                     </td>
                                 </tr>

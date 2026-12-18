@@ -26,53 +26,59 @@ def worker_python_executable(environment):
     return executable
 
 
+def _windows_process_info(pid: int):
+    """Read identity and liveness together, including exited processes with open handles."""
+    import ctypes
+    from ctypes import wintypes
+
+    class FileTime(ctypes.Structure):
+        _fields_ = [
+            ('dwLowDateTime', wintypes.DWORD),
+            ('dwHighDateTime', wintypes.DWORD),
+        ]
+
+    kernel32 = ctypes.WinDLL('kernel32', use_last_error=True)
+    open_process = kernel32.OpenProcess
+    open_process.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    open_process.restype = wintypes.HANDLE
+    kernel32.GetProcessTimes.argtypes = [
+        wintypes.HANDLE,
+        ctypes.POINTER(FileTime),
+        ctypes.POINTER(FileTime),
+        ctypes.POINTER(FileTime),
+        ctypes.POINTER(FileTime),
+    ]
+    kernel32.GetProcessTimes.restype = wintypes.BOOL
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+    handle = open_process(0x1000, False, pid)
+    if not handle:
+        return None, False if ctypes.get_last_error() == 87 else None
+    creation = FileTime()
+    exit_time = FileTime()
+    kernel_time = FileTime()
+    user_time = FileTime()
+    try:
+        if not kernel32.GetProcessTimes(
+            handle,
+            ctypes.byref(creation),
+            ctypes.byref(exit_time),
+            ctypes.byref(kernel_time),
+            ctypes.byref(user_time),
+        ):
+            return None, None
+        identity = (creation.dwHighDateTime << 32) | creation.dwLowDateTime
+        return identity, not bool(exit_time.dwHighDateTime or exit_time.dwLowDateTime)
+    finally:
+        kernel32.CloseHandle(handle)
+
+
 def process_start_identity(pid: int) -> int | None:
     if not isinstance(pid, int) or pid <= 0:
         return None
     if os.name == 'nt':
-        import ctypes
-        from ctypes import wintypes
-
-        class FileTime(ctypes.Structure):
-            _fields_ = [
-                ('dwLowDateTime', wintypes.DWORD),
-                ('dwHighDateTime', wintypes.DWORD),
-            ]
-
-        kernel32 = ctypes.WinDLL('kernel32', use_last_error=True)
-        open_process = kernel32.OpenProcess
-        open_process.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
-        open_process.restype = wintypes.HANDLE
-        kernel32.GetProcessTimes.argtypes = [
-            wintypes.HANDLE,
-            ctypes.POINTER(FileTime),
-            ctypes.POINTER(FileTime),
-            ctypes.POINTER(FileTime),
-            ctypes.POINTER(FileTime),
-        ]
-        kernel32.GetProcessTimes.restype = wintypes.BOOL
-        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
-        kernel32.CloseHandle.restype = wintypes.BOOL
-        handle = open_process(0x1000, False, pid)
-        if not handle:
-            return None
-        creation = FileTime()
-        exit_time = FileTime()
-        kernel_time = FileTime()
-        user_time = FileTime()
-        try:
-            if not kernel32.GetProcessTimes(
-                handle,
-                ctypes.byref(creation),
-                ctypes.byref(exit_time),
-                ctypes.byref(kernel_time),
-                ctypes.byref(user_time),
-            ):
-                return None
-            return (creation.dwHighDateTime << 32) | creation.dwLowDateTime
-        finally:
-            kernel32.CloseHandle(handle)
-
+        identity, _ = _windows_process_info(pid)
+        return identity
     try:
         with open('/proc/{}/stat'.format(pid), 'r', encoding='ascii') as stat_file:
             fields = stat_file.read().rsplit(')', 1)[1].split()
@@ -90,18 +96,11 @@ def process_identity_matches(pid: int | None, expected_start: int | None) -> boo
 def process_is_running(pid: int | None, expected_start: int | None) -> bool | None:
     if not pid or not expected_start:
         return None
-    with _process_registry_lock:
-        process = _process_registry.get(pid)
-    if process is not None and process.poll() is None:
-        return True
+    if os.name == 'nt':
+        identity, alive = _windows_process_info(pid)
+        return alive if identity == expected_start or identity is None else False
     current_identity = process_start_identity(pid)
     if current_identity is None:
-        if os.name == 'nt':
-            import ctypes
-
-            # ERROR_INVALID_PARAMETER is OpenProcess's missing-PID result.
-            # Other failures do not establish that the saved worker exited.
-            return False if ctypes.get_last_error() == 87 else None
         try:
             os.kill(pid, 0)
         except ProcessLookupError:

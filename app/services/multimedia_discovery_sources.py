@@ -309,7 +309,7 @@ def find_discovery_source_for_path(path: str) -> dict:
     )
 
 
-def inventory_selection(path: str) -> dict:
+def inventory_selection(path: str, *, compact=False) -> dict:
     """Resolve the selected scope and its inventory counters from SQLite."""
     from app.services.multimedia_folder_discovery import (
         _normalize_configured_path,
@@ -321,7 +321,7 @@ def inventory_selection(path: str) -> dict:
     roots = registered_roots_for_path(path)
     root, relative_path = roots[0] if roots else (None, '')
     source = None
-    for candidate, relative in roots:
+    for candidate, relative in (() if compact else roots):
         try:
             source = get_discovery_source(candidate.id, relative)
         except DiscoverySourceError:
@@ -349,6 +349,30 @@ def inventory_selection(path: str) -> dict:
             ),
         } if candidate_job else None),
     }
+    if compact:
+        from app.services.multimedia_explorer import ExplorerNotFound, ExplorerGenerationChanged, folder_scope
+
+        if root:
+            result['availability_status'] = root.availability_status
+            result['generation'] = root.active_generation
+            result['include_subfolders'] = root.include_subfolders
+        for candidate, relative in roots:
+            folder_id = db.session.query(MultimediaFolder.id).filter_by(
+                root_id=candidate.id, discovery_generation=candidate.active_generation, path=path,
+            ).scalar()
+            if folder_id is None:
+                continue
+            try:
+                _, snapshot = folder_scope(folder_id, candidate.id, candidate.active_generation)
+            except (ExplorerNotFound, ExplorerGenerationChanged):
+                continue
+            result['active'] = {
+                'generation': snapshot['generation'], 'folder_id': folder_id,
+                'discovered_at': snapshot['discovered_at'].isoformat() + 'Z' if snapshot['discovered_at'] else None,
+                'include_subfolders': snapshot['include_subfolders'],
+            }
+            break
+        return result
     if source is None:
         return result
 

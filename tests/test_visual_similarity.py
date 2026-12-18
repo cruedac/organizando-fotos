@@ -1,6 +1,7 @@
 import hashlib
 import os
 import tempfile
+import threading
 import time
 import unittest
 from datetime import datetime, timedelta
@@ -13,6 +14,7 @@ from sqlalchemy import inspect
 
 from app import create_app, db
 from app.models.multimedia import (
+    MultimediaDiscoveredFile,
     MultimediaDiscoveryJob,
     MultimediaFile,
     MultimediaFolder,
@@ -30,6 +32,7 @@ from app.services.visual_indexer import (
     resume_visual_job,
     run_visual_job,
     start_visual_thread,
+    stop_visual_job,
 )
 from app.services.visual_similarity import BKTree, build_similar_groups
 from config import Config
@@ -133,6 +136,16 @@ class VisualSimilarityTestCase(unittest.TestCase):
         )
         with self.app.app_context():
             db.session.add(record)
+            folder = MultimediaFolder.query.filter_by(root_id=self.discovery_root_id).one()
+            db.session.add(MultimediaDiscoveredFile(
+                root_id=self.discovery_root_id, discovery_generation=1, folder_id=folder.id,
+                path=record.path, relative_path=record.filename, filename=record.filename,
+                extension=record.extension, media_type='image', size_bytes=record.size_bytes,
+                mtime_ns=record.mtime_ns, attempt_token='fixture',
+            ))
+            folder.direct_file_count += 1
+            folder.direct_media_file_count += 1
+            MultimediaDiscoveryJob.query.filter_by(root_id=self.discovery_root_id).one().files_found += 1
             db.session.commit()
             return record.id
 
@@ -303,6 +316,57 @@ class VisualSimilarityTestCase(unittest.TestCase):
         self.assertEqual((status, processed), ('completed', 1))
         compute.assert_called_once()
 
+    def test_visual_inventory_starts_with_cached_images_and_only_opens_pending(self):
+        self._inventory(self._pattern_image(self.root / 'cached.png'))
+        self._analyze()
+        self._inventory(self._pattern_image(self.root / 'new.png'))
+        with self.app.app_context():
+            folder = MultimediaFolder.query.filter_by(root_id=self.discovery_root_id).one()
+            job = create_visual_job(self.root, discovered_directories=[folder.path],
+                                    discovery_root_id=folder.root_id, discovery_generation=1,
+                                    discovery_folder_id=folder.id)
+            self.assertEqual((job.files_total, job.files_skipped), (2, 1))
+            job_id = job.id
+        with patch('app.services.visual_indexer.validate_image_path') as validate:
+            run_visual_job(self.app, job_id)
+        self.assertEqual([call.args[1].name for call in validate.call_args_list], ['new.png'])
+        with self.app.app_context():
+            job = db.session.get(MultimediaVisualJob, job_id)
+            self.assertEqual((job.status, job.files_processed, job.files_skipped), ('completed', 1, 1))
+
+    def test_visual_resume_counts_cached_files_after_cursor_only_once(self):
+        broken = self.root / 'broken.png'
+        broken.write_bytes(b'not an image')
+        self._inventory(broken)
+        cached = self._inventory(self._pattern_image(self.root / 'cached.png'))
+        self._analyze(file_ids=[cached])
+        self._inventory(self._pattern_image(self.root / 'new.png'))
+        with self.app.app_context():
+            folder = MultimediaFolder.query.filter_by(root_id=self.discovery_root_id).one()
+            job_id = create_visual_job(self.root, discovered_directories=[folder.path],
+                                       discovery_root_id=folder.root_id, discovery_generation=1,
+                                       discovery_folder_id=folder.id).id
+
+        def stop_before_last(root, path, max_pixels):
+            if path.name == 'new.png':
+                with self.app.app_context():
+                    stop_visual_job(job_id)
+            return compute_visual_hashes(root, path, max_pixels=max_pixels)
+
+        with patch('app.services.visual_indexer.compute_visual_hashes', side_effect=stop_before_last):
+            run_visual_job(self.app, job_id)
+        with self.app.app_context():
+            job = db.session.get(MultimediaVisualJob, job_id)
+            self.assertEqual((job.status, job.files_skipped, job.files_with_errors), ('stopped', 1, 1))
+            resume_visual_job(job_id)
+        with patch('app.services.visual_indexer.compute_visual_hashes', wraps=compute_visual_hashes) as compute:
+            run_visual_job(self.app, job_id)
+        self.assertEqual([call.args[1].name for call in compute.call_args_list], ['new.png'])
+        with self.app.app_context():
+            job = db.session.get(MultimediaVisualJob, job_id)
+            self.assertEqual(job.status, 'completed_with_errors')
+            self.assertEqual((job.files_processed, job.files_skipped, job.files_with_errors), (1, 1, 1))
+
     def test_force_reanalysis_recalculates_hashes(self):
         path = self._pattern_image(self.root / 'forced.png')
         self._inventory(path)
@@ -366,7 +430,9 @@ class VisualSimilarityTestCase(unittest.TestCase):
             self.assertEqual(first_record.visual_status, 'indexed')
             job.lease_expires_at = datetime.utcnow() - timedelta(seconds=1)
             db.session.commit()
-            self.assertEqual(recover_expired_visual_jobs(), 1)
+            self.assertEqual(recover_expired_visual_jobs(), 0)
+            with patch('app.services.multimedia_index_jobs.process_is_running', return_value=False):
+                self.assertEqual(recover_expired_visual_jobs(), 1)
             resumed = resume_visual_job(job_id)
             self.assertEqual(resumed.last_file_id, first_id)
             self.assertFalse(resumed.force_reanalysis)
@@ -382,6 +448,55 @@ class VisualSimilarityTestCase(unittest.TestCase):
             self.assertEqual(job.status, 'completed')
             self.assertEqual(job.files_processed, 2)
             self.assertEqual(job.files_skipped, 0)
+
+    def test_detached_visual_worker_commits_image(self):
+        image_id = self._inventory(self._pattern_image(self.root / 'detached.png'))
+        with self.app.app_context():
+            job_id = create_visual_job(self.root).id
+            start_visual_thread(self.app, job_id)
+            job = db.session.get(MultimediaVisualJob, job_id)
+            self.assertIsNotNone(job.worker_pid)
+            self.assertNotEqual(job.worker_pid, os.getpid())
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline:
+            with self.app.app_context():
+                job = db.session.get(MultimediaVisualJob, job_id)
+                if job.status in ('completed', 'failed', 'interrupted', 'completed_with_errors'):
+                    self.assertEqual(job.status, 'completed', job.error_message)
+                    self.assertEqual(job.last_file_id, image_id)
+                    self.assertEqual(db.session.get(MultimediaFile, image_id).visual_status, 'indexed')
+                    break
+            time.sleep(.1)
+        else:
+            self.fail('El proceso visual no terminó a tiempo.')
+        for thread in threading.enumerate():
+            if thread.name == f'visual-watch-{job_id}':
+                thread.join(5)
+                self.assertFalse(thread.is_alive())
+
+    def test_visual_stop_retains_checkpoint_and_resume_processes_remaining_image(self):
+        first = self._inventory(self._pattern_image(self.root / 'first-stop.png'))
+        second = self._inventory(self._pattern_image(self.root / 'second-stop.png', color_shift=1))
+        with self.app.app_context():
+            job_id = create_visual_job(self.root).id
+
+        def stop_during_second(root, path, max_pixels):
+            if path.name == 'second-stop.png':
+                with self.app.app_context():
+                    self.assertEqual(stop_visual_job(job_id).status, 'stopping')
+            return compute_visual_hashes(root, path, max_pixels=max_pixels)
+
+        with patch('app.services.visual_indexer.compute_visual_hashes', side_effect=stop_during_second):
+            run_visual_job(self.app, job_id)
+        with self.app.app_context():
+            job = db.session.get(MultimediaVisualJob, job_id)
+            self.assertEqual((job.status, job.last_file_id, job.files_processed), ('stopped', first, 1))
+            self.assertIsNone(db.session.get(MultimediaFile, second).visual_phash)
+            resume_visual_job(job_id)
+        run_visual_job(self.app, job_id)
+        with self.app.app_context():
+            job = db.session.get(MultimediaVisualJob, job_id)
+            self.assertEqual((job.status, job.last_file_id, job.files_processed), ('completed', second, 2))
 
     def test_independent_selection_and_api_do_not_expose_absolute_paths(self):
         first = self._pattern_image(self.root / 'selected.png')
@@ -555,28 +670,17 @@ class VisualSimilarityTestCase(unittest.TestCase):
                 'pending',
             )
 
-        started = __import__('threading').Event()
-        release = __import__('threading').Event()
-        finished = __import__('threading').Event()
-
-        def blocked_worker(app, worker_job_id):
-            started.set()
-            release.wait(2)
-            finished.set()
-
-        try:
-            with patch(
-                'app.services.visual_indexer.run_visual_job',
-                side_effect=blocked_worker,
-            ) as worker:
-                start_visual_thread(self.app, 987654)
-                self.assertTrue(started.wait(2))
-                start_visual_thread(self.app, 987654)
-                release.set()
-                self.assertTrue(finished.wait(2))
-                self.assertEqual(worker.call_count, 1)
-        finally:
-            release.set()
+        launcher = 'app.services.multimedia_index_worker.'
+        with patch(launcher + 'subprocess.Popen') as process, patch(
+            launcher + 'process_start_identity', return_value=12345,
+        ), patch(launcher + 'Thread'):
+            process.return_value.pid = 65432
+            process.return_value.poll.return_value = None
+            with self.app.app_context():
+                start_visual_thread(self.app, job_id)
+            with self.other_app.app_context():
+                start_visual_thread(self.other_app, job_id)
+            process.assert_called_once()
 
     def test_migration_is_idempotent_and_preserves_legacy_scan_schema(self):
         with self.app.app_context():

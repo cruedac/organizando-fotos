@@ -104,6 +104,57 @@ class DuplicateReviewTestCase(unittest.TestCase):
             json={'file_id': file_id, 'state': state},
         )
 
+    def _recycle_pair(self):
+        digest = hashlib.sha256(b'same-content').hexdigest()
+        keep = self._record(self.local_root, 'keep.jpg')
+        candidate = self._record(self.local_root, 'candidate.jpg')
+        self._save_decision(digest, keep, 'keep')
+        self._save_decision(digest, candidate, 'candidate')
+        path = os.path.normcase(str(self.local_root / 'candidate.jpg'))
+        return f'/photos/api/recycle-candidates/{candidate}', dict(
+            json=dict(path=path, sha256=digest, confirm=True),
+            headers={'Origin': 'http://localhost'},
+        )
+
+    @patch('app.services.duplicate_recycle._recycle')
+    @patch('app.services.duplicate_recycle._protect_copy')
+    def test_recycle_candidate(self, protect, recycle):
+        from app.models.multimedia import MultimediaMetadata
+        url, params = self._recycle_pair()
+        path = params['json']['path']
+        with self.app.app_context():
+            db.session.add(MultimediaMetadata(path=path, status='processed', profile_version=1,
+                                              size_bytes=12, mtime_ns=1))
+            db.session.commit()
+        self.assertIn(b'/photos/recycle-candidates', self.client.get('/photos/hub').data)
+        page = self.client.get('/photos/recycle-candidates')
+        self.assertIn(b'candidate.jpg', page.data)
+        self.assertNotIn(b'keep.jpg', page.data)
+        self.assertEqual(self.client.post(url, json=params['json']).status_code, 403)
+        self.assertEqual(self.client.post(url, **params).status_code, 200)
+        recycle.assert_called_once()
+        protect.assert_called_once()
+        self.assertEqual(self._get_page().get_json()['total'], 0)
+        self.assertNotIn(b'candidate.jpg', self.client.get('/photos/recycle-candidates').data)
+        with self.app.app_context():
+            self.assertEqual(MultimediaFile.query.filter_by(path=path).one().status, 'missing')
+            self.assertEqual(MultimediaMetadata.query.filter_by(path=path).one().status, 'outdated')
+        self.assertEqual(self.client.post(url, **params).status_code, 409)
+
+    @patch('app.services.duplicate_recycle._recycle', side_effect=OSError('cancelled'))
+    @patch('app.services.duplicate_recycle._protect_copy')
+    def test_recycle_failure_and_changed_survivor(self, protect, recycle):
+        url, params = self._recycle_pair()
+        with self.assertLogs(self.app.logger, level='ERROR'):
+            self.assertEqual(self.client.post(url, **params).status_code, 503)
+        self.assertEqual(self._get_page().get_json()['total'], 1)
+        survivor = self.local_root / 'keep.jpg'
+        before = survivor.stat()
+        survivor.write_bytes(b'fake-content')
+        os.utime(survivor, ns=(before.st_atime_ns, before.st_mtime_ns))
+        self.assertEqual(self.client.post(url, **params).status_code, 409)
+        recycle.assert_called_once()
+
     def test_exact_hash_groups_include_cross_location_copies_only(self):
         self._record(self.local_root, 'same.jpg')
         self._record(self.nas_root, 'renamed.jpg')
@@ -222,11 +273,11 @@ class DuplicateReviewTestCase(unittest.TestCase):
             )
             db.session.commit()
             self.assertEqual(result, 'processed')
-            self.assertIsNone(
-                MultimediaDuplicateReview.query.filter_by(file_id=file_id).first()
-            )
+            decision = db.session.get(MultimediaDuplicateReview, file_id)
+            self.assertEqual(decision.sha256, digest)
+            self.assertNotEqual(decision.sha256, db.session.get(MultimediaFile, file_id).sha256)
 
-    def test_metadata_change_invalidates_decision_even_when_hash_is_unchanged(self):
+    def test_metadata_change_preserves_decision_when_hash_is_unchanged(self):
         file_id = self._record(self.local_root, 'touch.bin', b'same-bytes')
         self._record(self.local_root, 'copy.bin', b'same-bytes')
         digest = hashlib.sha256(b'same-bytes').hexdigest()
@@ -242,11 +293,9 @@ class DuplicateReviewTestCase(unittest.TestCase):
         with self.app.app_context():
             _index_file(source, 'video', 'test-scan', lambda: None, verification_job_id=1)
             db.session.commit()
-            self.assertIsNone(
-                MultimediaDuplicateReview.query.filter_by(file_id=file_id).first()
-            )
+            self.assertEqual(db.session.get(MultimediaDuplicateReview, file_id).decision, 'keep')
 
-    def test_scan_marks_missing_files_and_invalidates_their_decisions(self):
+    def test_scan_marks_missing_files_and_preserves_their_decisions(self):
         file_id = self._record(self.local_root, 'missing.bin', b'missing')
         self._record(self.local_root, 'copy.bin', b'missing')
         digest = hashlib.sha256(b'missing').hexdigest()
@@ -261,9 +310,8 @@ class DuplicateReviewTestCase(unittest.TestCase):
             db.session.commit()
             record = db.session.get(MultimediaFile, file_id)
             self.assertEqual(record.status, 'missing')
-            self.assertIsNone(
-                MultimediaDuplicateReview.query.filter_by(file_id=file_id).first()
-            )
+            self.assertEqual(db.session.get(MultimediaDuplicateReview, file_id).decision, 'keep')
+        self.assertEqual(self._get_page().get_json()['total'], 0)
 
     def test_thumbnail_cache_reuses_preview_without_touching_original(self):
         image_path = self.local_root / 'photo.jpg'
@@ -294,6 +342,33 @@ class DuplicateReviewTestCase(unittest.TestCase):
         response.close()
         self.assertEqual(image_path.read_bytes(), original_bytes)
         self.assertEqual(image_path.stat().st_mtime_ns, original_stat.st_mtime_ns)
+
+    def test_identical_copies_share_oriented_preview_and_open_separate_folders(self):
+        source = self.local_root / 'large.jpg'
+        exif = Image.Exif()
+        exif[274] = 6
+        Image.new('RGB', (3968, 2240), 'blue').save(source, exif=exif)
+        content = source.read_bytes()
+        first = self._record(self.local_root, 'large.jpg', content)
+        second = self._record(self.nas_root, 'copy.jpg', content)
+        with self.app.app_context():
+            preview = get_thumbnail_path(self.app.config, first)
+            with patch('app.services.duplicate_review.Image.open', side_effect=AssertionError):
+                self.assertEqual(preview, get_thumbnail_path(self.app.config, second))
+            with Image.open(preview) as thumbnail:
+                self.assertEqual(thumbnail.height, 240)
+                self.assertLess(thumbnail.width, thumbnail.height)
+        url = '/photos/api/inventory/duplicate-review/{}/open-folder'
+        with patch('app.routes.photos.os.startfile', create=True) as launch:
+            for ident, parent in ((first, self.local_root), (second, self.nas_root)):
+                response = self.client.post(url.format(ident), json={'path': 'ignored'})
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(Path(launch.call_args.args[0]), parent)
+            self.assertEqual(self.client.post(url.format(first), json={},
+                headers={'Origin': 'https://other.invalid'}).status_code, 403)
+            self.assertEqual(self.client.post(url.format(first), json={},
+                environ_overrides={'REMOTE_ADDR': '192.0.2.1'}).status_code, 403)
+            self.assertEqual(launch.call_count, 2)
 
     def test_thumbnail_cache_key_changes_after_reindexing_modified_image(self):
         image_path = self.local_root / 'changing.jpg'

@@ -220,7 +220,7 @@ def build_similar_groups(
 
 
 def get_visual_file(file_id: int) -> dict | None:
-    record = MultimediaFile.query.filter_by(id=file_id).first()
+    record = MultimediaFile.query.filter_by(id=file_id, status='indexed').first()
     if record is None:
         return None
     return {

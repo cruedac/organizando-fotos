@@ -19,8 +19,8 @@ def paths_overlap(first: str, second: str) -> bool:
 
 def acquire_operation_lock(root_path: str, job_type: str, job_id: int, scan_token: str):
     locks = MultimediaOperationLock.query
-    if job_type != 'metadata':
-        locks = locks.filter_by(job_type='metadata')
+    if job_type not in ('metadata', 'inventory'):
+        locks = locks.filter(MultimediaOperationLock.job_type.in_(('metadata', 'inventory')))
     if any(paths_overlap(root_path, lock.root_path) for lock in locks):
         raise IntegrityError('Overlapping multimedia operation', None, None)
     db.session.add(MultimediaOperationLock(

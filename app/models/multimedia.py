@@ -122,6 +122,8 @@ class MultimediaMetadataJob(db.Model):
     lease_expires_at = db.Column(db.DateTime)
     worker_pid = db.Column(db.Integer)
     worker_process_started_at = db.Column(db.BigInteger)
+    diagnostic = db.Column(db.JSON)
+    last_confirmed_batch = db.Column(db.Integer)
     heartbeat_at = db.Column(db.DateTime)
     cancel_requested_at = db.Column(db.DateTime)
     current_folder = db.Column(db.String(1024))
@@ -168,10 +170,16 @@ class MultimediaIndexJob(db.Model):
     scan_token = db.Column(db.String(36), nullable=False)
     force_rehash = db.Column(db.Boolean, nullable=False, default=False)
     automatic_discovery_job_id = db.Column(db.Integer)
+    request_key = db.Column(db.String(64))
     discovery_root_id = db.Column(db.Integer)
     discovery_generation = db.Column(db.Integer)
     discovery_folder_id = db.Column(db.Integer)
     worker_pid = db.Column(db.Integer)
+    worker_process_started_at = db.Column(db.BigInteger)
+    cancel_requested_at = db.Column(db.DateTime)
+    checkpoint_folder_id = db.Column(db.Integer)
+    checkpoint_file_id = db.Column(db.Integer)
+    pass_token = db.Column(db.String(36))
     phase = db.Column(db.String(40))
     current_item = db.Column(db.String(1024))
     heartbeat_at = db.Column(db.DateTime)
@@ -191,6 +199,12 @@ class MultimediaIndexJob(db.Model):
     finished_at = db.Column(db.DateTime)
 
 
+    __table_args__ = (
+        Index('uq_multimedia_index_job_request', 'request_key', unique=True,
+              sqlite_where=request_key.is_not(None)),
+    )
+
+
 class MultimediaVisualJob(db.Model):
     """Durable progress for an independent perceptual-image analysis job."""
 
@@ -208,6 +222,8 @@ class MultimediaVisualJob(db.Model):
     discovery_generation = db.Column(db.Integer)
     discovery_folder_id = db.Column(db.Integer)
     worker_pid = db.Column(db.Integer)
+    worker_process_started_at = db.Column(db.BigInteger)
+    cancel_requested_at = db.Column(db.DateTime)
     phase = db.Column(db.String(40))
     current_item = db.Column(db.String(1024))
     heartbeat_at = db.Column(db.DateTime)

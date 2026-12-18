@@ -2,6 +2,7 @@ import hashlib
 import json
 import logging
 import os
+import sqlite3
 from datetime import datetime, timedelta
 from pathlib import Path
 import subprocess
@@ -12,7 +13,7 @@ from unittest.mock import Mock, patch
 
 from flask import Flask
 from sqlalchemy import event, inspect, text
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, OperationalError
 
 from app import create_app, db
 from app.models.multimedia import (
@@ -288,7 +289,7 @@ class MultimediaMetadataTestCase(unittest.TestCase):
             {'SourceFile': (self.media / 'd.jpg').as_posix(), 'ExifTool:Error': 'private detail'},
             {'SourceFile': (self.media / 'c.jpg').as_posix(), 'File:FileType': 'JPEG'},
             {'SourceFile': (self.media / 'b.jpg').as_posix(), 'EXIF:ImageWidth': 7,
-             'ExifTool:Warning': 'private warning', 'EXIF:GPSLatitude': 1.25},
+             'ExifTool:Warning': 'Truncated private warning', 'EXIF:GPSLatitude': 1.25},
         ]
         job = self.run_as_registered_metadata_worker(db.session.get(MultimediaMetadataJob, job_id))
         self.assertEqual(job.status, 'completed_with_errors')
@@ -300,6 +301,11 @@ class MultimediaMetadataTestCase(unittest.TestCase):
         errors = client.get(response.json['progress_url'] + '/errors?limit=1').json['errors']
         self.assertEqual([item['code'] for item in errors], ['file_extraction_error'])
         self.assertNotIn('private', json.dumps((summary, errors)))
+        self.assertEqual(summary['last_confirmed_batch'], summary['current_batch'])
+        warning = MultimediaMetadata.query.filter(MultimediaMetadata.path.like('%b.jpg')).one().payload
+        self.assertEqual(warning['warning_categories'], {'lectura parcial': 1})
+        self.assertEqual(warning['warning_examples'], {'lectura parcial': 'truncated'})
+        self.assertNotIn('private warning', json.dumps(warning))
         self.assertEqual(MultimediaFile.query.count(), 0)
         self.assertEqual(MultimediaOperationLock.query.count(), 0)
         job = resume_metadata_job(job_id)
@@ -307,6 +313,34 @@ class MultimediaMetadataTestCase(unittest.TestCase):
         job = self.run_as_registered_metadata_worker(job)
         self.assertEqual((job.status, job.files_processed), ('completed', 4))
         self.assertEqual(self.calls[-1], ('d.jpg',))
+
+    def test_worker_persists_original_sqlite_error_and_confirmed_checkpoint(self):
+        self.add_photo('a.jpg')
+        scope = self.discover()
+        job = create_metadata_job(*scope)
+
+        def fail_checkpoint(control, outcomes):
+            with sqlite3.connect(':memory:') as connection:
+                try:
+                    connection.execute('SELECT * FROM absent_test_table')
+                except sqlite3.OperationalError as exc:
+                    raise OperationalError('private SQL statement', None, exc) from exc
+
+        with patch.object(MetadataJobControl, 'checkpoint', fail_checkpoint):
+            job = self.run_as_registered_metadata_worker(job)
+        result = serialize_metadata_job(job)
+        self.assertEqual(result['status'], 'failed')
+        self.assertEqual(result['reason'], 'metadata_persistence_error')
+        diagnostic = result['diagnostic']
+        self.assertEqual(diagnostic['exception'], 'OperationalError')
+        self.assertEqual(diagnostic['sqlite_code'], sqlite3.SQLITE_ERROR)
+        self.assertEqual(diagnostic['phase'], 'write_checkpoint')
+        self.assertEqual(diagnostic['current_batch'], 1)
+        self.assertIsNone(diagnostic['last_confirmed_batch'])
+        self.assertIsNotNone(diagnostic['file_id'])
+        self.assertNotIn('private SQL', diagnostic['message'])
+        self.assertEqual(MultimediaMetadataCheckpoint.query.count(), 0)
+        self.assertEqual(MultimediaMetadata.query.count(), 0)
 
     def test_worker_cooperative_stop_reaps_exiftool_and_preserves_forced_checkpoints(self):
         for name in ('a.jpg', 'b.jpg'):
@@ -504,6 +538,30 @@ class MultimediaMetadataTestCase(unittest.TestCase):
         self.assertEqual(MultimediaFile.query.count(), 0)
         self.assertEqual(first.read_bytes(), b'synthetic')
 
+    def test_place_name_is_saved_displayed_and_filled_on_reuse(self):
+        photo = self.add_photo('madrid.jpg')
+        scope = self.discover()
+        tags = {'SourceFile': photo.as_posix(), 'EXIF:GPSLatitude': 40.4168,
+                'EXIF:GPSLongitude': 3.7038, 'EXIF:GPSLongitudeRef': 'W'}
+        self.responses[(photo.name,)] = [tags]
+        self.extract(scope)
+        place = 'Cerca de Madrid (ES)'
+        row = MultimediaMetadata.query.one()
+        self.assertEqual(row.payload['location_name'], place)
+        row.payload = {}
+        db.session.commit()
+        client = self.app.test_client()
+        file_id = MultimediaDiscoveredFile.query.one().id
+        self.assertIn(place, client.get(f'/photos/inventory/metadata/files/{file_id}').get_data(as_text=True))
+        page = client.get('/photos/api/explorer/files', query_string={'folder_id': scope[2]}).get_json()
+        self.assertEqual(page['items'][0]['location_name'], place)
+        self.assertEqual(self.extract(scope)['reused'], 1)
+        self.assertEqual(len(self.calls), 1)
+        self.assertEqual(MultimediaMetadata.query.one().payload['location_name'], place)
+        tags.update({'IPTC:City': 'Madrid', 'XMP:Country': 'España'})
+        self.extract(scope, force=True)
+        self.assertEqual(MultimediaMetadata.query.one().payload['location_name'], 'Madrid, España')
+
     def test_resolves_capture_offsets_and_preserves_alternatives(self):
         photo = self.add_photo('capture.jpg')
         scope = self.discover()
@@ -539,6 +597,15 @@ class MultimediaMetadataTestCase(unittest.TestCase):
         self.assertEqual(self.extract(scope, force=True)['no_metadata'], 1)
         self.assertEqual(len(self.calls), 2)
 
+    def test_incremental_generation_extracts_only_new_file(self):
+        self.add_photo('existing.jpg')
+        self.extract(self.discover())
+        self.calls.clear()
+        self.add_photo('new.jpg', b'new')
+        result = self.extract(self.discover())
+        self.assertEqual(result['reused'], 1)
+        self.assertEqual(self.calls, [('new.jpg',)])
+
     def test_accepts_uppercase_extension_and_unicode_path_from_manifest(self):
         photo = self.add_photo('Cámara.JPG')
         self.assertEqual(self.extract(self.discover())['no_metadata'], 1)
@@ -561,7 +628,12 @@ class MultimediaMetadataTestCase(unittest.TestCase):
         self.assertEqual(self.extract(scope)['reused'], 1)
         self.assertEqual(len(self.calls), 1)
         self.assertEqual({row.sha256 for row in MultimediaMetadata.query.all()}, {'a' * 64})
-        self.assertTrue(all(row.width is None for row in MultimediaFile.query.all()))
+        self.assertEqual(MultimediaMetadata.query.count(), 2)
+        self.calls.clear()
+        with patch('app.services.multimedia_metadata._reuse_content',
+                   side_effect=AssertionError('unexpected duplicate lookup')):
+            self.assertEqual(self.extract(scope)['reused'], 2)
+        self.assertEqual(self.calls, [])
 
     def test_invalidates_on_discovery_change_and_rejects_old_generation(self):
         photo = self.add_photo('changes.jpg')

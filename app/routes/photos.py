@@ -6,20 +6,24 @@ from app.models.multimedia import (
     MultimediaRoot,
     MultimediaVisualJob,
 )
+from app.routes.multimedia_explorer import bp as explorer_bp
+from app.services import multimedia_explorer as explorer, duplicate_recycle
 from app.services.file_scanner import scan_for_media_recursive
 from app.services.media_metadata import format_size
+from app.services.multimedia_index_jobs import INDEX_ACTIVE, IndexJobConflict, find_request, stop_index_job
+from app.services.multimedia_index_worker import start_index_process
 from app.services.multimedia_indexer import (
     create_index_job,
     get_duplicate_groups,
     get_index_job,
     resume_index_job,
-    start_index_thread,
 )
 from app.services.visual_indexer import (
     create_visual_job,
     get_visual_job,
     resume_visual_job,
     start_visual_thread,
+    stop_visual_job,
 )
 from app.services.visual_hashing import VISUAL_HASH_VERSION
 from app.services.visual_similarity import build_similar_groups, get_visual_file
@@ -46,7 +50,6 @@ from app.services.multimedia_folder_discovery import (
     get_discovery_job,
     list_discovery_roots,
     register_discovery_root,
-    reconcile_discovery_job,
     resume_discovery_job,
     serialize_discovery_job,
     start_discovery_process,
@@ -65,7 +68,9 @@ from app.services.duplicate_review import (
     get_duplicate_group_files,
     get_duplicate_review_page,
     get_thumbnail_path,
+    validated_duplicate_source,
     save_file_decision,
+    mark_location_candidates,
 )
 from app.services.multimedia_duplicate_review_export import (
     export_duplicate_review_json,
@@ -83,6 +88,12 @@ import json
 import os
 
 bp = Blueprint('photos', __name__, url_prefix='/photos')
+bp.register_blueprint(explorer_bp)
+
+
+@bp.get('/explorer')
+def explorer_page():
+    return render_template('photos/explorer.html')
 
 
 def _validated_analysis_source(data):
@@ -107,6 +118,28 @@ def _validated_analysis_source(data):
         )
     source['path'] = folder
     return source
+
+
+def _persisted_folder_scope():
+    root_id = _integer_query_arg('root_id')
+    generation = _integer_query_arg('generation')
+    folder_id = _integer_query_arg('folder_id')
+    if root_id is None or generation is None or folder_id is None:
+        raise ValueError('Selecciona una carpeta y una generación activa.')
+    try:
+        return explorer.folder_scope(folder_id, root_id, generation)
+    except (explorer.ExplorerNotFound, explorer.ExplorerGenerationChanged) as exc:
+        raise DiscoverySourceError('La carpeta ya no pertenece al manifiesto activo.') from exc
+
+
+def _dashboard_read_source():
+    if 'folder_id' not in request.args:
+        return _validated_analysis_source({
+            'root_id': request.args.get('root_id', type=int),
+            'relative_path': request.args.get('path', ''),
+        })
+    folder, snapshot = _persisted_folder_scope()
+    return {'path': folder.path, 'paths': explorer.folder_paths(folder, snapshot)}
 
 
 def _validated_job_discovery_source(job):
@@ -164,12 +197,12 @@ def _ensure_root_idle(root_path: str, excluded_job=None) -> None:
     active_jobs = [
         ('inventory', job)
         for job in MultimediaIndexJob.query.filter(
-            MultimediaIndexJob.status.in_(('pending', 'running'))
+            MultimediaIndexJob.status.in_(INDEX_ACTIVE)
         ).all()
     ] + [
         ('visual', job)
         for job in MultimediaVisualJob.query.filter(
-            MultimediaVisualJob.status.in_(('pending', 'running'))
+            MultimediaVisualJob.status.in_(INDEX_ACTIVE)
         ).all()
     ]
     for job_type, job in active_jobs:
@@ -216,31 +249,45 @@ def start_multimedia_index():
     if not folder_access_allowed(current_app.config, str(root)):
         return jsonify({'error': 'La carpeta está fuera de las raíces autorizadas.'}), 403
 
+    request_key = data.get('request_key')
+    if request_key is not None and (
+        not isinstance(request_key, str) or not 1 <= len(request_key) <= 64
+        or not request_key.isascii() or not all(char.isalnum() or char in '-_' for char in request_key)
+    ):
+        return jsonify({'error': 'request_key no es válida.'}), 400
+    scope = source['root'].id, source['job'].generation, source['folder'].id
     try:
-        _ensure_root_idle(os.path.normcase(os.path.normpath(str(root))))
-        job = create_index_job(
-            root,
-            force_rehash=force_rehash,
-            operation_root=Path(operation_lock_scope(current_app.config, str(root))),
-            discovery_root_id=source['root'].id,
-            discovery_generation=source['job'].generation,
-            discovery_folder_id=source['folder'].id,
-        )
+        job = find_request(request_key)
+        if job is None:
+            _ensure_root_idle(os.path.normcase(os.path.normpath(str(root))))
+            job = create_index_job(
+                root, force_rehash=force_rehash, request_key=request_key,
+                operation_root=Path(operation_lock_scope(current_app.config, str(root))),
+                discovery_root_id=scope[0], discovery_generation=scope[1], discovery_folder_id=scope[2],
+            )
+        elif (job.discovery_root_id, job.discovery_generation, job.discovery_folder_id, job.force_rehash) != (
+            *scope, force_rehash,
+        ):
+            raise IndexJobConflict('La solicitud SHA ya se usó con otro ámbito o modo.')
     except RuntimeError as exc:
-        active_job = MultimediaIndexJob.query.filter_by(
-            active_lock='inventory'
-        ).first()
-        return jsonify({
-            'error': str(exc),
-            'job_id': active_job.id if active_job else None
-        }), 409
+        previous = find_request(request_key)
+        if previous is not None and (
+            previous.discovery_root_id, previous.discovery_generation,
+            previous.discovery_folder_id, previous.force_rehash,
+        ) == (*scope, force_rehash):
+            job = previous
+        else:
+            active_job = MultimediaIndexJob.query.filter_by(active_lock='inventory').first()
+            return jsonify({'error': str(exc), 'job_id': active_job.id if active_job else None}), 409
 
-    start_index_thread(current_app._get_current_object(), job.id)
+    if job.status == 'pending':
+        start_index_process(current_app._get_current_object(), job.id)
     return jsonify({
         'job_id': job.id,
-        'status': 'pending',
+        'status': job.status,
         'progress_url': url_for('photos.get_multimedia_index_job', job_id=job.id),
         'resume_url': url_for('photos.resume_multimedia_index_job', job_id=job.id),
+        'stop_url': url_for('photos.stop_multimedia_index_job', job_id=job.id),
     }), 202
 
 
@@ -296,19 +343,29 @@ def get_multimedia_metadata_overview():
         page = _integer_query_arg('page', 1)
         if root_id is None or generation is None or page < 1:
             raise ValueError
-        source = get_discovery_source(root_id, request.args.get('path', ''))
-        if source['job'].generation != generation:
-            raise DiscoverySourceError('La generación activa cambió.')
-    except DiscoverySourceError:
+        if 'folder_id' in request.args:
+            folder, snapshot = _persisted_folder_scope()
+        else:
+            source = get_discovery_source(root_id, request.args.get('path', ''))
+            if source['job'].generation != generation:
+                raise DiscoverySourceError('La generación activa cambió.')
+            folder, snapshot = explorer.folder_scope(source['folder'].id, root_id, generation)
+        source = {'folder': folder, 'root': db.session.get(MultimediaRoot, root_id),
+                  'job': db.session.get(MultimediaDiscoveryJob, snapshot['job_id'])}
+        totals = explorer.inventory_coverage(folder, snapshot)['accumulated']
+        return jsonify(metadata_overview(
+            source, page, totals=totals, scoped_folders=explorer.folder_ids(folder, snapshot),
+        ))
+    except (DiscoverySourceError, explorer.ExplorerGenerationChanged, explorer.ExplorerNotFound):
         return jsonify({'error': 'active_manifest_unavailable'}), 409
     except ValueError:
         return jsonify({'error': 'invalid_metadata_scope'}), 400
-    return jsonify(metadata_overview(source, page))
 
 
 @bp.route('/inventory/metadata/files/<int:file_id>')
 def view_multimedia_file_metadata(file_id):
     from app.services.multimedia_metadata_view import STATUS_LABELS, get_file_metadata
+    from app.services.multimedia_places import place_name
 
     result = get_file_metadata(file_id)
     if result is None:
@@ -316,6 +373,7 @@ def view_multimedia_file_metadata(file_id):
     file, metadata, state = result
     return render_template(
         'photos/metadata_detail.html', file=file, metadata=metadata,
+        location_name=place_name(metadata.payload, metadata.latitude, metadata.longitude) if metadata else None,
         state=state, status_label=STATUS_LABELS[state],
     )
 
@@ -323,9 +381,8 @@ def view_multimedia_file_metadata(file_id):
 @bp.route('/api/inventory/metadata/jobs/<int:job_id>', methods=['GET'])
 def get_multimedia_metadata_job(job_id):
     from app.models.multimedia import MultimediaMetadataJob
-    from app.services.multimedia_metadata_jobs import recover_metadata_jobs, serialize_metadata_job
+    from app.services.multimedia_metadata_jobs import serialize_metadata_job
 
-    recover_metadata_jobs()
     job = db.session.get(MultimediaMetadataJob, job_id)
     if job is None:
         abort(404)
@@ -394,16 +451,28 @@ def get_multimedia_index_job(job_id):
     return jsonify(job)
 
 
+@bp.route('/api/inventory/jobs/<int:job_id>/stop', methods=['POST'])
+def stop_multimedia_index_job(job_id):
+    existing = db.session.get(MultimediaIndexJob, job_id)
+    if existing is None:
+        abort(404)
+    if not is_managed_folder(current_app.config, existing.root_path):
+        abort(403)
+    try:
+        job = stop_index_job(job_id)
+    except RuntimeError as exc:
+        return jsonify({'error': str(exc)}), 409
+    if job is None:
+        abort(404)
+    return jsonify({'job_id': job.id, 'status': job.status}), 202 if job.status == 'stopping' else 200
+
+
 @bp.route('/api/inventory/jobs/<int:job_id>/resume', methods=['POST'])
 def resume_multimedia_index_job(job_id):
     """Resume an interrupted job from its root, reusing unchanged file hashes."""
     existing_job = MultimediaIndexJob.query.get(job_id)
     if existing_job is None:
         abort(404)
-    try:
-        _validated_job_discovery_source(existing_job)
-    except DiscoverySourceError as exc:
-        return jsonify({'error': str(exc)}), 409
     if not folder_access_allowed(current_app.config, existing_job.root_path):
         return jsonify({'error': 'La carpeta está fuera de las raíces autorizadas.'}), 403
     try:
@@ -423,7 +492,7 @@ def resume_multimedia_index_job(job_id):
     if job is None:
         abort(404)
 
-    start_index_thread(current_app._get_current_object(), job.id)
+    start_index_process(current_app._get_current_object(), job.id)
     return jsonify({
         'job_id': job.id,
         'status': 'pending',
@@ -450,9 +519,10 @@ def inventory_dashboard():
 
 @bp.route('/inventory/discovery/jobs/<int:job_id>')
 def inventory_discovery_job_detail(job_id):
-    job = get_discovery_job(job_id)
-    if job is None:
+    record = db.session.get(MultimediaDiscoveryJob, job_id)
+    if record is None:
         abort(404)
+    job = serialize_discovery_job(record)
     status_labels = {
         'pending': 'Pendiente',
         'running': 'En ejecución',
@@ -476,27 +546,73 @@ def inventory_discovery_job_detail(job_id):
     )
 
 
+def _duplicate_reference():
+    token = request.args.get('reference')
+    if token is None:
+        return None
+    kind, _, value = token.partition('-')
+    if not value.isascii() or not value.isdecimal() or len(value) > 18:
+        abort(400)
+    if kind == 'folder':
+        try:
+            row, _ = explorer.folder_scope(int(value), None, None)
+        except (explorer.ExplorerNotFound, explorer.ExplorerGenerationChanged):
+            abort(404)
+    elif kind in ('scan', 'summary'):
+        row = (PhotoScan if kind == 'scan' else PhotoScanSummary).query.get_or_404(int(value))
+    else:
+        abort(400)
+    if not row.path or not os.path.isabs(row.path):
+        abort(400)
+    return os.path.normcase(os.path.normpath(row.path))
+
+
 @bp.route('/inventory/duplicates')
 def duplicate_review_page():
-    return render_template('photos/duplicate_review.html')
+    return render_template('photos/duplicate_review.html',
+                           reference_path=_duplicate_reference(),
+                           visual_enabled=current_app.config.get('VISUAL_ANALYSIS_ENABLED', True))
+
+
+def _duplicate_filters():
+    return dict(
+        location=request.args.get('location', 'all'),
+        review=request.args.get('review', 'all'),
+        min_copies=_integer_query_arg('min_copies', 2),
+        max_copies=_integer_query_arg('max_copies'),
+        min_size=_integer_query_arg('min_size', 0),
+        max_size=_integer_query_arg('max_size'),
+    )
+
+
+@bp.route('/api/inventory/duplicate-review', methods=['PUT'])
+def mark_duplicate_location():
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify(error='Solicitud no válida.'), 400
+    try:
+        return jsonify(mark_location_candidates(
+            current_app.config, _duplicate_reference(), data.get('target'), **_duplicate_filters(),
+        ))
+    except ValueError as exc:
+        return jsonify(error=str(exc)), 400
 
 
 @bp.route('/api/inventory/duplicate-review', methods=['GET'])
 def get_duplicate_review_groups():
     try:
+        reference = _duplicate_reference()
         result = get_duplicate_review_page(
             current_app.config,
+            reference=reference,
             page=_integer_query_arg('page', 1),
             per_page=_integer_query_arg('per_page', 20),
             sort=request.args.get('sort', 'copies'),
             order=request.args.get('order', 'desc'),
-            location=request.args.get('location', 'all'),
-            review=request.args.get('review', 'all'),
-            min_copies=_integer_query_arg('min_copies', 2),
-            max_copies=_integer_query_arg('max_copies'),
-            min_size=_integer_query_arg('min_size', 0),
-            max_size=_integer_query_arg('max_size'),
+            **_duplicate_filters(),
         )
+        if reference:
+            result['coverage'] = explorer.scan_inventory({0: reference}, descendants=True, sha_only=True)[0]
     except ValueError as exc:
         return jsonify({'error': str(exc)}), 400
     return jsonify(result)
@@ -536,12 +652,32 @@ def get_duplicate_review_group_files(digest):
         result = get_duplicate_group_files(
             current_app.config,
             digest,
+            reference=_duplicate_reference(),
             page=_integer_query_arg('page', 1),
             per_page=_integer_query_arg('per_page', 24),
         )
     except DuplicateReviewError as exc:
         return jsonify({'error': str(exc)}), 400
     return jsonify(result)
+
+
+@bp.post('/api/inventory/duplicate-review/<int:file_id>/open-folder')
+def open_duplicate_folder(file_id):
+    if (request.remote_addr not in ('127.0.0.1', '::1') or not request.is_json
+            or request.headers.get('Origin', request.host_url.rstrip('/')) != request.host_url.rstrip('/')):
+        return jsonify(error='Abre la aplicación desde este equipo para acceder al Explorador.'), 403
+    if os.name != 'nt':
+        return jsonify(error='El Explorador de archivos solo está disponible en Windows.'), 400
+    try:
+        source, _ = validated_duplicate_source(current_app.config, file_id)
+        os.startfile(str(source.parent))
+    except FileNotFoundError as exc:
+        return jsonify(error=str(exc)), 404
+    except PermissionError:
+        return jsonify(error='No se permite abrir esta ubicación.'), 403
+    except OSError:
+        return jsonify(error='No se pudo abrir la carpeta en el Explorador de Windows.'), 503
+    return jsonify(status='ok')
 
 
 @bp.route('/api/inventory/duplicate-review/<int:file_id>/thumbnail', methods=['GET'])
@@ -574,12 +710,40 @@ def get_discovery_roots():
 
 @bp.route('/api/inventory/discovery/analysis-sources', methods=['GET'])
 def get_discovery_analysis_sources():
+    if request.args.get('workspace') == '1':
+        return jsonify(roots=explorer.roots(), sources=explorer.analysis_sources())
     return jsonify({
-        'sources': list_discovery_analysis_sources(),
+        'sources': (explorer.analysis_sources() if request.args.get('compact') == '1'
+                    else list_discovery_analysis_sources()),
         'message': (
             'Primero completa correctamente el descubrimiento de carpetas.'
         ),
     })
+
+
+@bp.get('/api/inventory/workspace/jobs')
+def get_inventory_workspace_jobs():
+    from app.models.multimedia import MultimediaOperationLock
+    from app.services.multimedia_dashboard import list_scoped_inventory_jobs
+    from app.services.multimedia_operation_lock import paths_overlap
+
+    root = db.session.get(MultimediaRoot, request.args.get('root_id', type=int))
+    if root is None:
+        abort(404)
+    folder = None
+    if 'folder_id' in request.args:
+        try:
+            folder, _ = _persisted_folder_scope()
+        except DiscoverySourceError:
+            return jsonify(error='La generación activa cambió.'), 409
+        except ValueError as exc:
+            return jsonify(error=str(exc)), 400
+    locks = [{'type': lock.job_type, 'id': lock.job_id} for lock in MultimediaOperationLock.query.all()
+             if paths_overlap(root.root_path, lock.root_path)]
+    return jsonify(jobs=list_scoped_inventory_jobs(
+        folder, root.active_generation, root=root, descendants=request.args.get('descendants', '1') != '0',
+    ),
+                   locks=locks, generation=root.active_generation)
 
 
 @bp.route('/api/inventory/discovery/folder-browser/drives', methods=['GET'])
@@ -605,7 +769,7 @@ def select_discovery_folder_browser_directory():
     if not isinstance(data, dict):
         return jsonify({'error': 'El cuerpo JSON debe ser un objeto.'}), 400
     try:
-        return jsonify(inventory_selection(data.get('path')))
+        return jsonify(inventory_selection(data.get('path'), compact=request.args.get('compact') == '1'))
     except ValueError as exc:
         return jsonify({'error': str(exc)}), 400
 
@@ -689,13 +853,13 @@ def start_inventory_discovery():
 
 @bp.route('/api/inventory/discovery/jobs/<int:job_id>', methods=['GET'])
 def get_inventory_discovery_job(job_id):
-    job = reconcile_discovery_job(job_id)
+    job = db.session.get(MultimediaDiscoveryJob, job_id)
     if job is None:
         abort(404)
     root = MultimediaRoot.query.get(job.root_id)
     if root is None:
         abort(404)
-    return jsonify({'job': get_discovery_job(job_id)})
+    return jsonify({'job': serialize_discovery_job(job)})
 
 
 @bp.route('/api/inventory/discovery/jobs/<int:job_id>/stop', methods=['POST'])
@@ -778,11 +942,6 @@ def get_inventory_dashboard_jobs():
     except OSError as exc:
         current_app.logger.warning('No se pudo consultar la carpeta del historial: %s', exc)
         return jsonify({'error': 'No se pudo consultar la carpeta seleccionada.'}), 400
-    from app.services.multimedia_indexer import recover_expired_index_jobs
-    from app.services.visual_indexer import recover_expired_visual_jobs
-
-    recover_expired_index_jobs()
-    recover_expired_visual_jobs()
     return jsonify({
         'jobs': list_inventory_jobs(os.path.normcase(os.path.normpath(str(folder))))
     })
@@ -835,7 +994,7 @@ def resume_inventory_dashboard_job(job_type, job_id):
                     job.root_path,
                 )),
             )
-            thread_starter = start_index_thread
+            thread_starter = start_index_process
         else:
             if not current_app.config.get('VISUAL_ANALYSIS_ENABLED', True):
                 return jsonify({'error': 'El análisis visual no está disponible.'}), 503
@@ -858,10 +1017,7 @@ def resume_inventory_dashboard_job(job_type, job_id):
 @bp.route('/api/inventory/dashboard/overview', methods=['GET'])
 def get_inventory_dashboard_overview():
     try:
-        source = _validated_analysis_source({
-            'root_id': request.args.get('root_id', type=int),
-            'relative_path': request.args.get('path', ''),
-        })
+        source = _dashboard_read_source()
         folder = source['path']
     except DiscoverySourceError as exc:
         return jsonify({'error': str(exc)}), 409
@@ -887,10 +1043,7 @@ def get_inventory_dashboard_files():
     if page is None or page < 1 or per_page is None or not 1 <= per_page <= 100:
         return jsonify({'error': 'La paginación no es válida.'}), 400
     try:
-        source = _validated_analysis_source({
-            'root_id': request.args.get('root_id', type=int),
-            'relative_path': request.args.get('path', ''),
-        })
+        source = _dashboard_read_source()
         folder = source['path']
     except DiscoverySourceError as exc:
         return jsonify({'error': str(exc)}), 409
@@ -917,10 +1070,7 @@ def get_inventory_dashboard_duplicates():
     if limit is None or not 1 <= limit <= 500:
         return jsonify({'error': 'limit debe estar entre 1 y 500.'}), 400
     try:
-        source = _validated_analysis_source({
-            'root_id': request.args.get('root_id', type=int),
-            'relative_path': request.args.get('path', ''),
-        })
+        source = _dashboard_read_source()
         folder = source['path']
     except DiscoverySourceError as exc:
         return jsonify({'error': str(exc)}), 409
@@ -950,10 +1100,7 @@ def get_inventory_dashboard_visual_groups():
     level = request.args.get('level', 'moderate')
     limit = request.args.get('limit', default=100, type=int)
     try:
-        source = _validated_analysis_source({
-            'root_id': request.args.get('root_id', type=int),
-            'relative_path': request.args.get('path', ''),
-        })
+        source = _dashboard_read_source()
         folder = source['path']
         groups = build_similar_groups(
             current_app.config['VISUAL_SIMILARITY_THRESHOLDS'],
@@ -1058,6 +1205,20 @@ def get_visual_analysis_job(job_id):
     return jsonify(job)
 
 
+@bp.route('/api/inventory/visual/jobs/<int:job_id>/stop', methods=['POST'])
+def stop_multimedia_visual_job(job_id):
+    existing = db.session.get(MultimediaVisualJob, job_id)
+    if existing is None:
+        abort(404)
+    if not is_managed_folder(current_app.config, existing.root_path):
+        abort(403)
+    try:
+        job = stop_visual_job(job_id)
+    except RuntimeError as exc:
+        return jsonify({'error': str(exc)}), 409
+    return jsonify({'job_id': job.id, 'status': job.status}), 202 if job.status == 'stopping' else 200
+
+
 @bp.route('/api/inventory/visual/jobs/<int:job_id>/resume', methods=['POST'])
 def resume_visual_analysis_job(job_id):
     existing_job = MultimediaVisualJob.query.get(job_id)
@@ -1139,6 +1300,41 @@ def get_visual_similarity_thresholds():
 def index():
     """Página principal de fotos"""
     return render_template('photos/index.html')
+
+@bp.route('/recycle-candidates')
+def recycle_candidates():
+    query = duplicate_recycle.reviewed_images(current_app.config, 'candidate')
+    per_page = 24
+    total = query.count()
+    pages = max(1, (total + per_page - 1) // per_page)
+    page = min(pages, max(1, request.args.get('page', 1, type=int)))
+    photos = query.order_by('path').offset((page - 1) * per_page).limit(per_page).all()
+    return render_template('photos/recycle_candidates.html', photos=photos, total=total,
+                           page=page, pages=pages)
+
+
+@bp.route('/api/recycle-candidates/<int:file_id>', methods=['POST'])
+def recycle_photo(file_id):
+    if (request.remote_addr not in ('127.0.0.1', '::1')
+            or request.host.split(':')[0].lower() not in ('localhost', '127.0.0.1')
+            or request.headers.get('Origin') != request.host_url.rstrip('/')
+            or not request.is_json):
+        return jsonify(error='Abre la aplicación desde localhost en el equipo Windows.'), 403
+    data = request.get_json(silent=True)
+    if (not isinstance(data, dict) or data.get('confirm') is not True
+            or not isinstance(data.get('sha256'), str) or not isinstance(data.get('path'), str)):
+        return jsonify(error='Falta confirmar la foto seleccionada.'), 400
+    try:
+        duplicate_recycle.recycle_candidate(current_app.config, file_id, data['sha256'], data['path'])
+    except ValueError as exc:
+        return jsonify(error=str(exc)), 409
+    except FileNotFoundError:
+        return jsonify(error='Falta una copia o ha cambiado desde la indexación.'), 409
+    except Exception:
+        current_app.logger.exception('Error al reciclar la candidata %s', file_id)
+        return jsonify(error='No se pudo confirmar la operación. Comprueba la papelera y el inventario.'), 503
+    return jsonify(recycled=True)
+
 
 @bp.route('/hub')
 def hub():

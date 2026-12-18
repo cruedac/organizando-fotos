@@ -1,196 +1,285 @@
-# organizando-fotos
+# Organizando Fotos
 
-Aplicación web en Flask para organizar archivos multimedia. Proporciona una interfaz moderna y responsive para gestionar archivos multimedia con una base de datos SQLite a través de SQLAlchemy.
+Aplicación web en Flask para descubrir, indexar y consultar archivos multimedia. Usa SQLite mediante SQLAlchemy y una interfaz responsive basada en Jinja2, Bootstrap 5 y JavaScript.
 
-## Características
+Los originales son de solo lectura: la aplicación no elimina, mueve ni modifica archivos multimedia.
 
-### Gestión de Archivos
-- Escaneo recursivo de directorios
-- Detección automática de tipos de archivo
-- Análisis estadístico de contenido multimedia
-- Interfaz web moderna y responsive
+## Funcionalidades
 
-### Sistema de Tablas Dinámicas
-- Creación y gestión de tablas personalizadas
-- Definición flexible de campos:
-  - Múltiples tipos de datos (TEXT, INTEGER, REAL, DATE, DATETIME, BOOLEAN)
-  - Configuración avanzada por campo:
-    - Clave primaria
-    - Auto incremento
-    - Valores por defecto
-    - Restricciones de obligatoriedad
+### Inventario multimedia
 
-### Gestión de Tipos de Archivo
-- Interfaz de administración de tipos de archivo
-- Configuración flexible de extensiones soportadas
-- Categorización automática por tipo:
-  - Imágenes
-  - Videos
-  - Audio
+- Registro de raíces y carpetas desde el navegador de unidades o por ruta.
+- Descubrimiento recursivo con generaciones activa y candidata.
+- Actualización incremental y verificación forzada del inventario.
+- Indexación SHA-256 en trabajos reanudables y supervisados.
+- Extracción separada de metadatos con ExifTool.
+- Consulta de metadatos, cobertura, GPS, dimensiones y datos técnicos sin leer los originales desde las vistas.
+- Análisis visual con firmas perceptuales y grupos de similitud.
+- Exploración paginada de carpetas y archivos.
+- Detección de duplicados exactos por SHA-256 y revisión manual de decisiones.
+- Exportación de decisiones de duplicados para restauración posterior.
+- Detención cooperativa y recuperación controlada de trabajos interrumpidos.
 
-### Gestión de Videos
-- Catálogo completo de videos con metadatos:
-  - Información básica (título, año, duración)
-  - Detalles técnicos (formato, resolución)
-  - Organización (categorías, etiquetas)
-- Importación de datos desde sistemas legacy
-- Búsqueda y filtrado avanzado:
-  - Por título y descripción
-  - Por categoría y tipo de medio
-  - Por año
-- Soporte para múltiples formatos:
-  - Digital: mp4, avi, mov, etc.
-  - Análogo: 8mm, Hi-8, Digital-8
-- Validación del tipo de soporte frente a un catálogo editable
-- Almacenamiento y copia directa de la ruta de archivo
+### Análisis por carpetas
 
-### Mantenimiento del Sistema
-- Panel con estadísticas en vivo de la base de datos
-- Copias de seguridad bajo demanda del fichero SQLite
-- Diferenciación entre tablas operativas y de sistema
-- Gestión de tablas dinámicas con salvaguardas al eliminar
+- Escaneo recursivo configurable con/sin subdirectorios.
+- Conteo por imágenes, vídeos y audio.
+- Distribución por extensión y detección de archivos sin extensión.
+- Progreso en tiempo real mediante Server-Sent Events.
+- Resúmenes agregados y detalle persistente por carpeta.
+- Conservación separada de escaneos históricos y del inventario persistente.
 
-### Análisis de Archivos
-- Escaneo configurable de directorios (con/sin subdirectorios)
-- **Progreso en tiempo real durante el escaneo:**
-  - Contador de archivos encontrados por tipo (imágenes, videos, audios)
-  - Tiempo transcurrido actualizado cada segundo
-  - Actualizaciones vía Server-Sent Events (SSE)
-  - Indicadores visuales de progreso (spinner, barra de progreso)
-- Estadísticas detalladas:
-  - Conteo por tipo de archivo
-  - Distribución por extensión
-  - Detección de archivos sin extensión
-- Interfaz visual para resultados
-- API REST para integración
+### Catálogo de vídeos
 
-### Tipos de Archivos Soportados
-- Imágenes: `.jpg`, `.jpeg`, `.png`, `.gif`, `.bmp`, `.tiff`, `.webp`, `.heic`, `.svg`, `.raw`, `.CR2`, `.CR3`
-- Videos: `.mp4`, `.avi`, `.mov`, `.wmv`, `.flv`, `.mkv`, `8mm`, `hi-8`, `digital-8`
-- Audio: `.mp3`, `.wav`, `.ogg`, `.aac`, `.flac`
+- CRUD de películas y metadatos técnicos.
+- Búsqueda por título, descripción, categoría, año y tipo de medio.
+- Gestión de soportes físicos y digitales.
+- Importación desde CSV y SQL.
+- Paginación y filtros sincronizados con la base de datos.
+
+### Administración
+
+- Tablas dinámicas con tipos TEXT, INTEGER, REAL, DATE, DATETIME y BOOLEAN.
+- CRUD de campos y registros con salvaguardas.
+- Gestión de tipos de archivo y tipos de soporte.
+- Estadísticas en vivo de SQLite.
+- Copias de seguridad y exportación/importación de tablas y base de datos.
+- Vaciamiento protegido del inventario tras confirmación.
+
+## Diagrama de funcionalidades
+
+```mermaid
+flowchart TD
+    U[Usuario en navegador] --> UI[Interfaz Flask + Jinja + JavaScript]
+
+    UI --> ANALISIS[Análisis por carpetas]
+    UI --> INVENTARIO[Inventario multimedia]
+    UI --> VIDEOS[Catálogo de vídeos]
+    UI --> ADMIN[Administración]
+
+    subgraph Fotos["Fotos y multimedia"]
+        ANALISIS --> ESCANEO[Descubrimiento rápido]
+        ESCANEO --> SSE[Progreso SSE]
+        ESCANEO --> RESUMEN[Resúmenes y detalle por carpeta]
+
+        INVENTARIO --> RAICES[Registrar raíces]
+        RAICES --> DESCUBRIR[Crear generación candidata]
+        DESCUBRIR --> PROMOVER[Promover manifiesto completo]
+        PROMOVER --> SHA[Indexación SHA-256]
+        PROMOVER --> META[Extracción ExifTool]
+        SHA --> DUP[Duplicados exactos]
+        SHA --> VISUAL[Análisis visual]
+        META --> CONSULTA[Metadatos, GPS y cobertura]
+
+        DESCUBRIR --> TRABAJOS[Trabajos reanudables]
+        SHA --> TRABAJOS
+        META --> TRABAJOS
+        VISUAL --> TRABAJOS
+        TRABAJOS --> EXPLORADOR[Explorador paginado]
+        TRABAJOS --> REVIEW[Revisión de duplicados]
+    end
+
+    VIDEOS --> PELIS[CRUD y búsqueda]
+    ADMIN --> TABLAS[Tablas dinámicas]
+    ADMIN --> TIPOS[Tipos de archivo y soporte]
+    ADMIN --> MANT[Backup, importación y estadísticas]
+
+    subgraph Persistencia["Persistencia local"]
+        DB[(SQLite multimedia.db)]
+        LOGS[Logs rotativos]
+        REPORTES[Informes de importación]
+        THUMB[Miniaturas y cachés]
+    end
+
+    RESUMEN --> DB
+    PROMOVER --> DB
+    SHA --> DB
+    META --> DB
+    DUP --> DB
+    VISUAL --> DB
+    PELIS --> DB
+    TABLAS --> DB
+    TIPOS --> DB
+    MANT --> DB
+    MANT --> LOGS
+    MANT --> REPORTES
+    REVIEW --> THUMB
+
+    ORIGINALES[(Archivos originales)]
+    ESCANEO -. solo descubre .-> ORIGINALES
+    SHA -. lectura SHA sin modificar .-> ORIGINALES
+    META -. lectura ExifTool sin modificar .-> ORIGINALES
+    VISUAL -. lectura visual sin modificar .-> ORIGINALES
+```
+
+## Requisitos
+
+- Windows recomendado.
+- Python 3.10 o posterior.
+- SQLite 3.35 o posterior para operaciones de migración compatibles.
+- ExifTool opcional para extracción avanzada de metadatos.
+
+La ruta predeterminada de ExifTool es `C:\Herramientas\ExifTool\exiftool.exe`. Puede modificarse con la variable `MULTIMEDIA_EXIFTOOL` en `.env`.
 
 ## Instalación
 
 1. Clonar el repositorio:
-```bash
+
+```powershell
 git clone https://github.com/cruedac/organizando-fotos.git
-cd organizando-fotos
+Set-Location organizando-fotos
 ```
 
-2. Crear y activar entorno virtual:
-```bash
+2. Crear y activar el entorno virtual:
+
+```powershell
 python -m venv .venv
-# Windows
 .\.venv\Scripts\Activate.ps1
-# Linux/Mac
-source .venv/bin/activate
 ```
 
 3. Instalar dependencias:
-```bash
-pip install -r requirements.txt
+
+```powershell
+python -m pip install --upgrade pip
+python -m pip install -r requirements.txt
 ```
 
-4. Configurar el entorno:
-```bash
-# Copiar el archivo de ejemplo
-cp .env.example .env
-# Editar .env con tus configuraciones
+4. Crear la configuración local:
+
+```powershell
+Copy-Item .env.example .env
 ```
 
-## Uso
+Edita `.env` solo si necesitas rutas o opciones específicas. No añadas credenciales reales al repositorio.
 
-1. Iniciar la aplicación:
-```bash
-python run.py
+Variables principales:
+
+| Variable | Uso |
+|---|---|
+| `SECRET_KEY` | Clave de sesión Flask. |
+| `ORGANIZANDOFOTOS_DB_PATH` | Ruta opcional a otra base SQLite. |
+| `MULTIMEDIA_ALLOWED_ROOTS` | Raíces permitidas separadas por `;` en Windows. Vacía permite usar la lista usual de administración. |
+| `MULTIMEDIA_EXIFTOOL` | Ruta al ejecutable ExifTool. |
+
+## Inicio
+
+Desde el directorio del proyecto:
+
+```powershell
+.\.venv\Scripts\python.exe run.py
 ```
 
-2. Acceder a través del navegador:
+Abrir `http://127.0.0.1:5000`.
+
+El arranque crea o actualiza la estructura SQLite, aplica las migraciones aditivas y prepara `uploads/`, `logs/` y `data/import_reports/`.
+
+## Uso básico
+
+### Analizar carpetas
+
+1. Abrir **Fotos → Analizar contenido**.
+2. Seleccionar una carpeta.
+3. Elegir si se incluyen subdirectorios.
+4. Ejecutar el escaneo y guardar el resumen si se desea conservarlo.
+
+### Gestionar el inventario persistente
+
+1. Abrir **Fotos → Inventario multimedia**.
+2. Registrar una raíz o elegir una ya registrada.
+3. Ejecutar el descubrimiento y revisar el ámbito.
+4. Iniciar SHA-256, extracción de metadatos o análisis visual según necesidad.
+5. Consultar el progreso y reanudar solo los trabajos detenidos o interrumpidos que el usuario quiera recuperar.
+
+### Explorar y revisar duplicados
+
+- **Fotos → Explorador multimedia** permite navegar el manifiesto persistente, consultar carpetas, pasar páginas y ver el detalle de archivos.
+- **Fotos → Duplicados multimedia** agrupa copias por SHA-256 y permite marcar decisiones sin modificar los originales.
+
+### Vídeos y administración
+
+- **Videos** ofrece catálogo, CRUD, búsqueda y filtros.
+- **Mantenimiento** muestra estadísticas, backups, exportaciones e importaciones.
+- **Tablas** permite crear tablas dinámicas y gestionar sus registros.
+- **Utilidades** contiene herramientas auxiliares de análisis.
+
+## Arquitectura
+
+```text
+app/
+├── routes/      Blueprints y endpoints Flask
+├── models/      Modelos SQLAlchemy y esquema SQLite
+├── services/    Descubrimiento, SHA-256, metadatos, visual y trabajos
+├── templates/   Vistas Jinja
+└── static/      CSS y JavaScript
+
+migrations/      Migraciones aditivas de SQLite
+database/        Utilidades de diagnóstico y migración
+deploy/          Docker, Nginx y supervisor
+tests/           Pruebas focalizadas
+data/            Base SQLite y artefactos persistentes
 ```
-http://localhost:5000
+
+Blueprints principales:
+
+| Blueprint | Responsabilidad |
+|---|---|
+| `main` | Inicio, utilidades y análisis general. |
+| `photos` | Escaneos, inventario, metadatos, explorador y duplicados. |
+| `multimedia_explorer` | Consulta JSON de carpetas y archivos. |
+| `videos` | Catálogo legacy y gestión de películas. |
+| `maintenance` | Estadísticas, backups, tablas e importaciones. |
+| `tables` | Tablas y registros dinámicos. |
+| `api` | Operaciones JSON complementarias. |
+
+La base predeterminada es `data/multimedia.db`. Los workers comparten SQLite y conservan el progreso mediante checkpoints y bloqueos de operación.
+
+## Persistencia multimedia
+
+El flujo persistente separa cuatro fases:
+
+1. **Descubrimiento:** enumera carpetas y crea un manifiesto candidato.
+2. **Promoción:** solo acepta generaciones completas y consistentes.
+3. **SHA-256:** reutiliza huellas válidas y verifica cambios antes de invalidar resultados.
+4. **Metadatos y análisis visual:** trabajan de forma independiente sobre el manifiesto activo.
+
+Los trabajos tienen recuperación controlada. Al arrancar, la aplicación usa la política predeterminada «Preguntar al iniciar» y no reanuda automáticamente un trabajo interrumpido sin una selección expresa.
+
+## Tipos admitidos
+
+La configuración predeterminada reconoce:
+
+- Imágenes: JPG, JPEG, PNG, GIF, BMP, TIFF, WEBP, HEIC/HEIF, AVIF, SVG y formatos RAW.
+- Vídeos: MP4, AVI, MOV, WMV, FLV y MKV.
+- Audio: MP3, WAV, OGG, AAC y FLAC.
+
+Los tipos pueden ampliarse desde la gestión de mantenimiento o mediante `Config.ALLOWED_EXTENSIONS`.
+
+## Pruebas
+
+Ejecutar las pruebas disponibles:
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest tests
 ```
 
-### Funcionalidades Principales:
+Las pruebas de persistencia y concurrencia usan SQLite temporal o archivos temporales. No ejecutan descubrimientos ni modificaciones sobre inventarios reales.
 
-#### Análisis de Directorios
-1. Acceder a la página principal
-2. Seleccionar una carpeta para analizar
-3. Configurar opciones de escaneo (incluir/excluir subdirectorios)
-4. Ver resultados detallados:
-   - Resumen por tipo de archivo
-   - Estadísticas por extensión
-   - Visualización gráfica
+## Despliegue
 
-#### Gestión de Tipos de Archivo
-1. Ir a "Mantenimiento" -> "Tipos de Archivo"
-2. Gestionar extensiones soportadas:
-   - Añadir nuevas extensiones
-   - Modificar tipos existentes
-   - Eliminar extensiones no deseadas
+Esta aplicación requiere acceso al sistema y un proceso Python persistente. No es compatible con hosting compartido como Hostinger, GoDaddy o Bluehost.
 
-#### Tablas Dinámicas
-1. Ir a "Mantenimiento" -> "Tablas"
-2. Operaciones disponibles:
-   - Crear nuevas tablas
-   - Añadir y configurar campos
-   - Gestionar estructura existente
-   - Eliminar tablas y campos
+Opciones compatibles:
 
-#### Gestión de Videos
-1. Ir a "Videos"
-2. Operaciones disponibles:
-   - Importar datos desde archivos SQL
-   - Buscar videos por título, descripción y metadatos
-   - Filtrar por categoría, año y tipo de medio
-   - Ver detalles técnicos y contenido adicional
-   - Gestionar información de videos analógicos y digitales
+1. Docker y Docker Compose: `deploy/docker-compose.yml`.
+2. VPS Linux con supervisión: `deploy/supervisor.conf`.
+3. Desarrollo o ejecución local en Windows.
 
-## Tecnologías Utilizadas
-- **Flask 2.0.3**: Framework web
-- **SQLAlchemy 1.4**: ORM para base de datos
-- **Flask-Caching**: Sistema de cacheo en memoria para optimización
-- **Bootstrap 5**: Framework CSS para interfaz responsive
-- **Python-dotenv**: Gestión de configuración
-- **Jinja2**: Motor de plantillas
-- **SQLite**: Base de datos relacional
-- **Pillow**: Procesamiento de imágenes
-- **Threading & Queue**: Procesamiento asíncrono para progreso en tiempo real
-- **Server-Sent Events (SSE)**: Actualizaciones en tiempo real al cliente
+Consultar `deploy/README.md` para la configuración completa.
 
-## Optimizaciones Implementadas
-- ✅ **Sistema de cacheo** con Flask-Caching (timeout 5 minutos)
-- ✅ **Índices en base de datos** para búsquedas rápidas (año, categoría, tipo de medio)
-- ✅ **Paginación** en listados de videos (25 registros por página)
-- ✅ **Consolidación de código** con utilidades compartidas (date_utils.py)
-- ✅ **Progreso en tiempo real** mediante SSE con threading
-- ✅ **Logs rotativos** para monitoreo (UTF-8, tamaño máximo 10MB)
+## Documentación complementaria
 
-## Deployment
-Esta aplicación requiere **servidor con control completo** (VPS, servidor dedicado, o Docker).
-
-**NO es compatible con hosting compartido** (Hostinger, GoDaddy, Bluehost shared hosting) porque requiere:
-- Acceso SSH y permisos para instalar paquetes
-- Proceso Python persistente en ejecución
-- Control sobre servidor web y proxy inverso
-
-**Opciones de deployment viables:**
-1. **Docker** (recomendado) - Ver `deploy/README.md`
-2. **VPS Linux** (DigitalOcean, Linode, AWS EC2)
-3. **Desarrollo local** (Windows, Linux, macOS)
-
-Consulta la documentación completa en `deploy/README.md`.
-
-## Estado del Proyecto
-- [x] Interfaz web responsive
-- [x] Sistema de blueprints Flask
-- [x] Gestión de tablas dinámicas
-- [x] Análisis de directorios con progreso en tiempo real
-- [x] API REST para escaneo
-- [x] Importación de archivos
-- [x] Gestión de metadatos de video
-- [x] Catálogo de videos
-- [x] Sistema de cacheo y optimización
-- [ ] Organización automática
-- [ ] Sistema de usuarios y autenticación
-- [ ] Procesamiento avanzado de imágenes
-- [ ] API completa RESTful
+- `ESTADO_PROYECTO.md`: estado actual y etapas verificadas.
+- `GUIA_USUARIO.md`: guía funcional.
+- `database/schema/README.md`: arquitectura de datos.
+- `SECURITY-REVIEW.md`: riesgos y recomendaciones.
+- `deploy/README.md`: despliegue.

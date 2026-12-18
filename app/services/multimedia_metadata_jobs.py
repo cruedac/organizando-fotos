@@ -6,16 +6,16 @@ from pathlib import Path
 from time import monotonic
 from uuid import uuid4
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 
 from app import db
-from app.models.multimedia import MultimediaMetadataCheckpoint, MultimediaMetadataJob, MultimediaRoot
-from app.services.multimedia_discovery_sources import get_discovery_source_by_id
+from app.models.multimedia import MultimediaFolder, MultimediaMetadataCheckpoint, MultimediaMetadataJob, MultimediaRoot
 from app.services.multimedia_indexer import DiscoveryManifestError
 from app.services.multimedia_metadata import MetadataError, extract_metadata
 from app.services.multimedia_operation_lock import acquire_operation_lock, release_operation_lock
 from app.services.multimedia_worker_process import process_is_running, process_start_identity
+from app.services.multimedia_diagnostics import describe_error
 
 ACTIVE = ('pending', 'running', 'stopping')
 RESUMABLE = ('stopped', 'interrupted', 'failed', 'completed_with_errors')
@@ -46,10 +46,12 @@ def _current_job(job_id):
 
 
 def _active_source(root_id, generation, folder_id):
-    source = get_discovery_source_by_id(root_id, generation, folder_id)
-    if source['root'].active_generation != generation:
-        raise ValueError('La generación seleccionada ya no está activa.')
-    return source
+    from app.services.multimedia_explorer import ExplorerGenerationChanged, ExplorerNotFound, folder_scope
+
+    try:
+        return folder_scope(folder_id, root_id, generation)
+    except (ExplorerGenerationChanged, ExplorerNotFound) as exc:
+        raise ValueError('La generación seleccionada ya no está activa.') from exc
 
 
 def _queue(job, registered_path):
@@ -62,6 +64,7 @@ def _queue(job, registered_path):
     job.worker_pid = None
     job.worker_process_started_at = None
     job.error_code = None
+    job.diagnostic = None
     job.finished_at = None
     job.updated_at = now
     db.session.flush()
@@ -69,18 +72,25 @@ def _queue(job, registered_path):
 
 
 def create_metadata_job(root_id, generation, folder_id, *, force=False):
+    from app.services.multimedia_explorer import folder_ids
+
     recover_metadata_jobs()
     try:
+        folder, snapshot = _active_source(root_id, generation, folder_id)
+        total = db.session.scalar(select(func.coalesce(func.sum(MultimediaFolder.direct_media_file_count), 0)).where(
+            MultimediaFolder.id.in_(folder_ids(folder, snapshot)),
+        ))
+        db.session.rollback()
         _begin_write()
-        source = _active_source(root_id, generation, folder_id)
+        folder, snapshot = _active_source(root_id, generation, folder_id)
         job = MultimediaMetadataJob(
-            root_path=source['folder'].path, discovery_root_id=root_id,
+            root_path=folder.path, discovery_root_id=root_id,
             discovery_generation=generation, discovery_folder_id=folder_id,
             force_extraction=force,
-            files_found=sum(folder.direct_media_file_count for folder in source['folders']),
+            files_found=total,
         )
         db.session.add(job)
-        _queue(job, source['root'].root_path)
+        _queue(job, snapshot['root_path'])
         db.session.commit()
         return job
     except IntegrityError:
@@ -108,7 +118,7 @@ def _finish(job, status, code=None, *, abandoned=False):
     release_operation_lock(job.scan_token)
 
 
-def finish_metadata_job(job_id, token, status, code=None):
+def finish_metadata_job(job_id, token, status, code=None, diagnostic=None):
     try:
         _begin_write()
         job = _current_job(job_id)
@@ -118,6 +128,10 @@ def finish_metadata_job(job_id, token, status, code=None):
         if job.cancel_requested_at:
             status, code = 'stopped', 'requested_stop'
         _finish(job, status, code)
+        job.diagnostic = diagnostic
+        if diagnostic is not None:
+            diagnostic['current_batch'] = job.current_batch
+            diagnostic['last_confirmed_batch'] = job.last_confirmed_batch
         db.session.commit()
     except Exception:
         db.session.rollback()
@@ -137,6 +151,7 @@ def recover_metadata_jobs(*, reaped=None):
             dead = process_is_running(job.worker_pid, job.worker_process_started_at) is False
         if dead:
             abandoned.append(identity)
+    db.session.rollback()
     for job_id, token, pid, identity in abandoned:
         try:
             _begin_write()
@@ -144,6 +159,7 @@ def recover_metadata_jobs(*, reaped=None):
             if (
                 job is not None and job.scan_token == token and job.status in ACTIVE
                 and job.worker_pid == pid and job.worker_process_started_at == identity
+                and (pid is not None or job.lease_expires_at is None or job.lease_expires_at <= now)
             ):
                 if job.cancel_requested_at:
                     _finish(job, 'stopped', 'requested_stop', abandoned=True)
@@ -189,11 +205,11 @@ def resume_metadata_job(job_id):
             return None
         if job.status not in RESUMABLE:
             raise MetadataError('job_not_resumable')
-        source = _active_source(job.discovery_root_id, job.discovery_generation, job.discovery_folder_id)
+        _, snapshot = _active_source(job.discovery_root_id, job.discovery_generation, job.discovery_folder_id)
         deleted = MultimediaMetadataCheckpoint.query.filter_by(job_id=job_id, outcome='error').delete()
         job.files_processed -= deleted
         job.files_with_errors = 0
-        _queue(job, source['root'].root_path)
+        _queue(job, snapshot['root_path'])
         db.session.commit()
         return job
     except IntegrityError:
@@ -212,6 +228,8 @@ class MetadataJobControl:
         self.abort_worker = abort_worker
         self.last_heartbeat = 0
         self.root = None
+        self.phase = 'preparation'
+        self.current_file_id = None
 
     def _require_running(self, scan_token, status, cancel_requested_at):
         if scan_token != self.token or status not in ('running', 'stopping'):
@@ -229,20 +247,21 @@ class MetadataJobControl:
 
     def poll(self):
         table = MultimediaMetadataJob.__table__
-        with db.engine.begin() as connection:
+        with db.engine.connect() as connection:
             row = connection.execute(select(
                 table.c.scan_token, table.c.status, table.c.cancel_requested_at,
             ).where(table.c.id == self.job_id)).first()
             if row is None:
                 raise MetadataLeaseLost('worker_lease_lost')
             self._require_running(*row)
-            if monotonic() - self.last_heartbeat >= HEARTBEAT_SECONDS:
-                now = datetime.utcnow()
+        if monotonic() - self.last_heartbeat >= HEARTBEAT_SECONDS:
+            now = datetime.utcnow()
+            with db.engine.begin() as connection:
                 connection.execute(table.update().where(
                     table.c.id == self.job_id, table.c.scan_token == self.token,
                     table.c.status == 'running', table.c.cancel_requested_at.is_(None),
                 ).values(heartbeat_at=now, lease_expires_at=now + LEASE, updated_at=now))
-                self.last_heartbeat = monotonic()
+            self.last_heartbeat = monotonic()
 
     def _job_for_write(self):
         with db.session.no_autoflush:
@@ -263,6 +282,8 @@ class MetadataJobControl:
         db.session.commit()
 
     def prepare(self, batch):
+        self.phase = 'preparation'
+        self.current_file_id = batch[0].id
         self._check_root()
         self.poll()
         done = set(db.session.scalars(select(MultimediaMetadataCheckpoint.file_id).where(
@@ -270,6 +291,7 @@ class MetadataJobControl:
             MultimediaMetadataCheckpoint.file_id.in_([record.id for record in batch]),
         )))
         remaining = [record for record in batch if record.id not in done]
+        db.session.rollback()
         if remaining:
             _begin_write()
             job = self._job_for_write()
@@ -292,12 +314,14 @@ class MetadataJobControl:
             setattr(job, field, getattr(job, field) + 1)
             job.warnings_count += warnings
         job.files_processed += len(outcomes)
+        job.last_confirmed_batch = job.current_batch
         job.heartbeat_at = job.updated_at = datetime.utcnow()
         job.lease_expires_at = job.heartbeat_at + LEASE
 
 
 def run_metadata_job(app, job_id, token, process_options=None, *, abort_worker=None):
     with app.app_context():
+        control = None
         try:
             _begin_write()
             job = _current_job(job_id)
@@ -334,7 +358,9 @@ def run_metadata_job(app, job_id, token, process_options=None, *, abort_worker=N
             db.session.rollback()
             # Only the engine's fixed codes are suitable for monitoring.
             code = str(exc) if type(exc) is MetadataError else 'extraction_failed'
-            finish_metadata_job(job_id, token, 'failed', code)
+            diagnostic = describe_error(exc.__cause__ or exc, control.phase if control else 'startup')
+            diagnostic['file_id'] = control.current_file_id if control else None
+            finish_metadata_job(job_id, token, 'failed', code, diagnostic)
 
 
 def serialize_metadata_job(job):
@@ -371,5 +397,6 @@ def serialize_metadata_job(job):
         else None,
         'heartbeat_at': job.heartbeat_at.isoformat() + 'Z' if job.heartbeat_at else None,
         'reason': 'requested_stop' if job.status == 'stopping' else job.error_code,
+        'diagnostic': job.diagnostic, 'last_confirmed_batch': job.last_confirmed_batch,
         'resumable': job.status in RESUMABLE, 'stoppable': job.status in ACTIVE,
     }

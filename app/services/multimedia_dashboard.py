@@ -4,10 +4,11 @@ from __future__ import annotations
 import os
 import re
 from datetime import datetime
-from pathlib import Path, PureWindowsPath
+from pathlib import Path, PurePosixPath, PureWindowsPath
 
 from sqlalchemy import and_, func, or_
 
+from app import db
 from app.models.multimedia import (
     MultimediaFile,
     MultimediaIndexJob,
@@ -197,7 +198,7 @@ def list_inventory_files(
     allowed_directories: list[str] | None = None,
 ) -> dict:
     query = MultimediaFile.query.filter(
-        _folder_filter(folder_path, allowed_directories)
+        _folder_filter(folder_path, allowed_directories), MultimediaFile.status != 'missing',
     )
     total = query.count()
     rows = query.order_by(
@@ -230,8 +231,8 @@ def list_inventory_files(
     }
 
 
-def _job_result(job, job_type: str, folder_path: str) -> dict:
-    from app.services.multimedia_indexer import is_index_worker_active
+def _job_result(job, job_type: str, folder_path: str, *, technical=True) -> dict:
+    from app.services.multimedia_index_jobs import INDEX_RESUMABLE, index_worker_state
     from app.services.visual_indexer import is_visual_worker_active
 
     visual = job_type == 'visual'
@@ -239,15 +240,18 @@ def _job_result(job, job_type: str, folder_path: str) -> dict:
     processed = job.files_processed
     skipped = job.files_skipped
     errors = job.files_with_errors
-    activity = get_worker_events(job_type, job.id)
+    activity = get_worker_events(job_type, job.id) if technical else []
     completed = job.status in ('completed', 'completed_with_errors')
     worker_alive = (
         is_visual_worker_active(job.id)
         if visual
-        else is_index_worker_active(job.id)
+        else index_worker_state(job)
     )
     display_status = job.status
-    if job.status == 'running' and not worker_alive:
+    if (worker_alive is None
+            and (job.status in ('running', 'stopping') or (job.status == 'pending' and job.worker_pid))):
+        display_status = 'identity_unverified'
+    elif job.status == 'running' and worker_alive is False:
         display_status = 'worker_lost'
     elif job.status == 'interrupted':
         display_status = 'worker_lost'
@@ -256,8 +260,10 @@ def _job_result(job, job_type: str, folder_path: str) -> dict:
     elif (
         job.status == 'running'
         and worker_alive
-        and job.checkpoint_at
-        and (datetime.utcnow() - job.checkpoint_at).total_seconds() >= 900
+        and (
+            (not visual and job.lease_expires_at and job.lease_expires_at < datetime.utcnow())
+            or (job.checkpoint_at and (datetime.utcnow() - job.checkpoint_at).total_seconds() >= 900)
+        )
     ):
         display_status = 'stalled'
     considered = processed + skipped + errors
@@ -269,6 +275,7 @@ def _job_result(job, job_type: str, folder_path: str) -> dict:
     return {
         'id': job.id,
         'type': job_type,
+        'generation': job.discovery_generation,
         'status': display_status,
         'persisted_status': job.status,
         'force_rehash': getattr(job, 'force_rehash', None),
@@ -289,12 +296,8 @@ def _job_result(job, job_type: str, folder_path: str) -> dict:
         'started_at': job.started_at.isoformat() if job.started_at else None,
         'finished_at': job.finished_at.isoformat() if job.finished_at else None,
         'elapsed_seconds': elapsed,
-        'resumable': display_status in (
-            'interrupted',
-            'failed',
-            'worker_lost',
-            'error',
-        ),
+        'stoppable': job.status in ('pending', 'running'),
+        'resumable': job.status in INDEX_RESUMABLE,
         'worker_alive': worker_alive,
         'worker_pid': (
             job.worker_pid
@@ -348,3 +351,101 @@ def list_inventory_jobs(folder_path: str, limit: int = 20) -> list:
         key=lambda job: job['created_at'] or '',
         reverse=True,
     )[:limit]
+
+
+def list_scoped_inventory_jobs(folder, generation, *, root=None, descendants=True):
+    from app.models.multimedia import MultimediaDiscoveryJob, MultimediaMetadataJob
+    from app.services.multimedia_metadata_jobs import serialize_metadata_job
+
+    root = root or db.session.get(MultimediaRoot, folder.root_id)
+    path = folder.path if folder is not None else root.root_path
+    library = folder is None or folder.path == root.root_path
+    windows = PureWindowsPath(path).is_absolute()
+    path_type = PureWindowsPath if windows else PurePosixPath
+    selected = path_type(path)
+    ancestors = [str(parent) for parent in selected.parents if parent.is_relative_to(path_type(root.root_path))]
+    separator = '\\' if windows else '/'
+    prefix = path.rstrip('/\\') + separator
+    upper = prefix[:-1] + chr(ord(separator) + 1)
+    direct = not descendants and folder is not None and folder.direct_subfolder_count > 0
+    jobs = []
+    active = ('pending', 'running', 'stopping')
+    for kind, model in (('inventory', MultimediaIndexJob), ('visual', MultimediaVisualJob),
+                        ('metadata', MultimediaMetadataJob)):
+        query = model.query.filter(or_(
+            model.discovery_root_id == root.id,
+            and_(model.discovery_root_id.is_(None), model.root_path == path),
+        ))
+        if not library:
+            query = query.filter(or_(
+                model.root_path.in_([path, *ancestors]),
+                and_(model.root_path >= prefix, model.root_path < upper),
+            ))
+        for item in query.order_by(model.status.in_(active).desc(), model.id.desc()).limit(25):
+            if kind == 'metadata':
+                data = serialize_metadata_job(item)
+                diagnostic = data.get('diagnostic') or {}
+                job = {
+                    'id': item.id, 'type': kind, 'generation': item.discovery_generation,
+                    'status': item.status, 'files_found': item.files_found, 'files_processed': item.files_processed,
+                    'files_reused': item.files_skipped,
+                    'files_calculated': item.files_extracted + item.files_without_metadata,
+                    'files_pending': data['files_pending'], 'files_with_errors': item.files_with_errors,
+                    'percent': data['percent'], 'error_message': diagnostic.get('message') or (
+                        data['reason'] if data['reason'] != 'requested_stop' else None
+                    ),
+                    'elapsed_seconds': data['elapsed_seconds'], 'speed': data['files_per_second'],
+                    'eta_seconds': data['eta_seconds'], 'stoppable': item.status in ('pending', 'running'),
+                    'resumable': data['resumable'],
+                }
+            else:
+                job = _job_result(item, kind, path, technical=False)
+                job['files_calculated'] = job['files_processed']
+                job['files_reused'] = job.pop('files_skipped')
+                # Processed, reused and errored files all advance the checkpoint.
+                job['files_processed'] += job['files_reused'] + job['files_with_errors']
+            job.update(path=item.root_path, created_at=item.created_at.isoformat(),
+                       last_activity_at=(item.heartbeat_at or item.updated_at).isoformat())
+            if kind != 'metadata':
+                elapsed = ((item.finished_at or datetime.utcnow()) - item.started_at).total_seconds() if item.started_at else 0
+                job['elapsed_seconds'] = max(0, elapsed)
+            jobs.append(job)
+    for item in MultimediaDiscoveryJob.query.filter_by(root_id=root.id).order_by(
+        MultimediaDiscoveryJob.status.in_(active).desc(), MultimediaDiscoveryJob.id.desc(),
+    ).limit(25):
+        elapsed = ((item.finished_at or datetime.utcnow()) - item.started_at).total_seconds() if item.started_at else 0
+        jobs.append({
+            'id': item.id, 'type': 'discovery', 'generation': item.generation, 'path': root.root_path,
+            'status': item.status, 'files_found': item.folders_total, 'files_processed': item.folders_processed,
+            'files_pending': max(0, item.folders_total - item.folders_processed),
+            'files_with_errors': item.folders_with_errors, 'elapsed_seconds': max(0, elapsed),
+            'percent': round(100 * item.folders_processed / item.folders_total) if item.folders_total else 0,
+            'error_message': _safe_error(item.error_message, root.root_path),
+            'created_at': item.created_at.isoformat(),
+            'last_activity_at': (item.heartbeat_at or item.updated_at).isoformat(),
+            'stoppable': item.status in ('pending', 'running'),
+            'resumable': item.generation == root.candidate_generation and item.status in (
+                'interrupted', 'failed', 'completed_with_errors', 'stopped', 'cancelled',
+            ),
+        })
+    for job in jobs:
+        job_path = path_type(job['path'])
+        job['scope_relation'] = (
+            'ancestor' if job_path in selected.parents or (direct and job_path == selected)
+            else 'descendant' if job_path != selected and job_path.is_relative_to(selected)
+            else 'exact'
+        )
+        job['generation_scope'] = (
+            'active' if job['generation'] is not None and job['generation'] == generation else
+            'candidate' if job['type'] == 'discovery' and job['generation'] == root.candidate_generation else
+            'historical'
+        )
+        if job['generation_scope'] == 'historical':
+            job['resumable'] = False
+        if job['type'] != 'metadata':
+            elapsed = job['elapsed_seconds']
+            work = job['files_processed'] - (job['files_reused'] if job['type'] == 'visual' else 0)
+            speed = work / elapsed if elapsed > 0 else None
+            job['speed'] = round(speed, 2) if speed is not None else None
+            job['eta_seconds'] = round(job['files_pending'] / speed) if speed and job['status'] == 'running' else None
+    return sorted(jobs, key=lambda job: job['created_at'] or '', reverse=True)

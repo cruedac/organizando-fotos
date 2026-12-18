@@ -47,3 +47,6 @@
 - Integración con servicios en la nube (Google Drive, Dropbox)
 - Dashboard con gráficos y estadísticas avanzadas
 
+### Explorador Multimedia:
+- Si se amplia la foto, apareceran unos selectores de imagen siguiente e imagen anterior y se podrá navegar en ellas
+- ![alt text](image.png) --> Tendría que que añadirse un nuevo botón para calcular/recalcular el sha, exft etc..

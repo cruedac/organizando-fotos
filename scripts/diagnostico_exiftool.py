@@ -33,6 +33,8 @@ VIDEO_TAGS = (
     'AudioSampleRate', 'AvgBitrate', 'ImageSize', 'SourceImageWidth', 'SourceImageHeight',
 )
 EDITORIAL_TAGS = (
+    'IPTC:City', 'IPTC:Province-State', 'IPTC:Country-PrimaryLocationName',
+    'XMP:City', 'XMP:State', 'XMP:Country', 'XMP:Location', 'IPTC:Sub-location',
     'IPTC:ObjectName', 'IPTC:Headline', 'IPTC:Caption-Abstract', 'IPTC:Keywords',
     'IPTC:By-line', 'IPTC:CopyrightNotice', 'IPTC:DateCreated', 'IPTC:TimeCreated',
     'XMP:Title', 'XMP:Description', 'XMP:Subject', 'XMP:HierarchicalSubject',

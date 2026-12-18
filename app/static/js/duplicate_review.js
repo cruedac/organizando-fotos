@@ -3,6 +3,7 @@ document.addEventListener('DOMContentLoaded', function () {
     if (!root) return;
 
     const groupsUrl = root.dataset.groupsUrl;
+    const reference = root.dataset.reference;
     const reviewUrl = root.dataset.reviewUrl;
     const thumbnailUrl = root.dataset.thumbnailUrl;
     const groupsElement = document.getElementById('duplicateGroups');
@@ -24,6 +25,10 @@ document.addEventListener('DOMContentLoaded', function () {
 
     async function requestJson(url, options) {
         const response = await fetch(url, options || {});
+        if (!response.headers.get('content-type')?.includes('application/json')) {
+            throw new Error('El servidor no pudo atender la solicitud (HTTP ' + response.status +
+                '). Reinicia la aplicación y vuelve a cargar la página.');
+        }
         const result = await response.json();
         if (!response.ok) throw new Error(result.error || 'No se pudo completar la solicitud.');
         return result;
@@ -63,10 +68,11 @@ document.addEventListener('DOMContentLoaded', function () {
         if (file.media_type === 'image') {
             const image = document.createElement('img');
             image.loading = 'lazy';
+            image.decoding = 'async';
             image.alt = 'Miniatura de ' + file.filename;
             image.className = 'img-fluid rounded';
             image.style.maxHeight = '220px';
-            image.src = thumbnailUrl.replace(/\/0\/thumbnail$/, '/' + file.id + '/thumbnail');
+            image.src = thumbnailUrl.replace(/\/0\/thumbnail$/, '/' + file.id + '/thumbnail') + '?v=' + digest;
             image.addEventListener('error', function () {
                 image.remove();
                 appendText(imageHolder, 'span', 'text-muted small p-3', 'Miniatura no disponible');
@@ -78,6 +84,8 @@ document.addEventListener('DOMContentLoaded', function () {
         }
 
         appendText(panel, 'h3', 'h6', file.filename);
+        if (reference) appendText(panel, 'span', 'badge mb-2 ' + (file.in_reference ? 'bg-primary' : 'bg-secondary'),
+            file.in_reference ? 'Carpeta de referencia' : 'Otra ubicación');
         const details = document.createElement('div');
         details.className = 'row g-1 small mb-2';
         appendText(details, 'div', 'col-6 text-muted', file.location_label);
@@ -148,7 +156,40 @@ document.addEventListener('DOMContentLoaded', function () {
             }
         });
 
-        panel.append(imageHolder, details, pathText, hashDetails, label, save);
+        const openFolder = document.createElement('button');
+        openFolder.type = 'button';
+        openFolder.className = 'btn btn-sm btn-outline-primary mb-2';
+        openFolder.textContent = 'Abrir carpeta';
+        openFolder.title = 'Abrir en el Explorador de Windows · ' + file.path;
+        const folderError = document.createElement('div');
+        folderError.className = 'text-danger small';
+        folderError.setAttribute('role', 'alert');
+        openFolder.addEventListener('click', async () => {
+            openFolder.disabled = true;
+            folderError.textContent = '';
+            try {
+                let url = groupsUrl + '/' + file.id + '/open-folder';
+                let body = {};
+                // Older running instances only expose the shared folder opener.
+                if (!root.dataset.folderUrl) {
+                    if (!['localhost', '127.0.0.1', '[::1]'].includes(location.hostname)) {
+                        throw new Error('Abre la aplicación desde el equipo Windows que contiene las fotos.');
+                    }
+                    const end = Math.max(file.path.lastIndexOf('\\'), file.path.lastIndexOf('/'));
+                    if (end < 0) throw new Error('No se pudo identificar la carpeta de la foto.');
+                    url = '/tables/open-folder';
+                    body = { path: file.path.slice(0, end + 1) };
+                }
+                await requestJson(url, {
+                    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body)
+                });
+            } catch (error) {
+                folderError.textContent = error.message;
+            } finally {
+                openFolder.disabled = false;
+            }
+        });
+        panel.append(imageHolder, openFolder, folderError, details, pathText, hashDetails, label, save);
         card.appendChild(panel);
         return card;
     }
@@ -161,6 +202,7 @@ document.addEventListener('DOMContentLoaded', function () {
             per_page: String(filesPerPage)
         });
         try {
+            if (reference) params.set('reference', reference);
             const result = await requestJson(groupUrl(group.sha256) + '?' + params.toString());
             content.replaceChildren();
             appendText(content, 'p', 'small text-muted',
@@ -230,7 +272,53 @@ document.addEventListener('DOMContentLoaded', function () {
         return section;
     }
 
+    const target = document.getElementById('duplicateTarget');
+    const apply = document.getElementById('duplicateApply');
+    const outcome = document.getElementById('duplicateOutcome');
+    let filteredUrl;
+    let groupCount = 0;
+    let saving = false;
+    let requestId = 0;
+
+    function updateApply() {
+        if (apply) apply.disabled = saving || !target.value || !filteredUrl || !groupCount;
+    }
+
+    target?.addEventListener('change', updateApply);
+    apply?.addEventListener('click', async () => {
+        if (apply.disabled) return;
+        const label = target.selectedOptions[0].textContent;
+        if (!window.confirm(label + '\nSe revisarán ' + groupCount +
+            ' grupos de todas las páginas filtradas. Se guardarán las decisiones sin borrar archivos. ¿Continuar?')) return;
+        saving = true;
+        target.disabled = true;
+        updateApply();
+        outcome.textContent = 'Guardando decisiones…';
+        try {
+            const result = await requestJson(filteredUrl, {
+                method: 'PUT',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ target: target.value })
+            });
+            target.value = '';
+            page = 1;
+            await loadGroups();
+            outcome.textContent = 'Nuevas candidatas: ' + result.marked +
+                ' · Nuevas copias para conservar: ' + result.kept + ' · Grupos omitidos: ' + result.skipped;
+        } catch (error) {
+            outcome.textContent = error.message;
+        } finally {
+            saving = false;
+            target.disabled = false;
+            updateApply();
+        }
+    });
+
     async function loadGroups() {
+        const id = ++requestId;
+        filteredUrl = null;
+        if (outcome) outcome.textContent = '';
+        updateApply();
         clearError();
         const params = new URLSearchParams({
             page: String(page),
@@ -247,7 +335,22 @@ document.addEventListener('DOMContentLoaded', function () {
         if (maxCopies) params.set('max_copies', maxCopies);
         if (maxRecoverable) params.set('max_size', maxRecoverable);
         try {
-            const result = await requestJson(groupsUrl + '?' + params.toString());
+            if (reference) params.set('reference', reference);
+            const url = groupsUrl + '?' + params.toString();
+            const result = await requestJson(url);
+            if (id !== requestId) return;
+            filteredUrl = url;
+            groupCount = result.total;
+            updateApply();
+            if (reference) {
+                const coverage = result.coverage;
+                document.getElementById('duplicateCoverage').textContent = !coverage
+                    ? 'Sin inventariar. Registra la carpeta y calcula SHA-256 para buscar duplicados.'
+                    : !coverage.media ? 'No hay archivos multimedia registrados en esta carpeta.'
+                    : (coverage.partial || coverage.direct_only || coverage.sha < coverage.media ? 'Búsqueda parcial. ' : '') +
+                        coverage.sha.toLocaleString('es-ES') + ' de ' + coverage.media.toLocaleString('es-ES') +
+                        ' archivos multimedia con SHA-256 vigente.' + (!coverage.sha ? ' Calcula SHA-256 en el inventario.' : '');
+            }
             Object.keys(result.summary).forEach(function (key) {
                 const element = document.querySelector('[data-summary="' + key + '"]');
                 if (!element) return;
@@ -256,7 +359,9 @@ document.addEventListener('DOMContentLoaded', function () {
                     : String(result.summary[key]);
             });
             groupsElement.replaceChildren();
-            if (!result.groups.length) {
+            if (reference && !result.coverage?.sha) {
+                appendText(groupsElement, 'p', 'text-muted', 'No hay archivos con SHA-256 vigente para comparar.');
+            } else if (!result.groups.length) {
                 appendText(groupsElement, 'p', 'text-muted',
                     'No hay grupos que coincidan con los filtros seleccionados.');
             } else {
@@ -270,7 +375,7 @@ document.addEventListener('DOMContentLoaded', function () {
             document.getElementById('duplicatePrevious').disabled = result.page <= 1;
             document.getElementById('duplicateNext').disabled = result.page >= pages;
         } catch (error) {
-            showError(error.message);
+            if (id === requestId) showError(error.message);
         }
     }
 
@@ -295,4 +400,77 @@ document.addEventListener('DOMContentLoaded', function () {
     });
 
     loadGroups();
+});
+
+document.addEventListener('DOMContentLoaded', () => {
+    const panel = document.getElementById('visualReview');
+    if (!panel) return;
+    const form = document.getElementById('visualReviewForm');
+    const selector = document.getElementById('visualReviewScope');
+    const results = document.getElementById('visualReviewResults');
+    const submit = form.querySelector('button');
+    let sources = null;
+    let inFlight = false;
+    async function read(url) {
+        const response = await fetch(url, { signal: AbortSignal.timeout(30000), cache: 'no-store' });
+        const data = await response.json();
+        if (!response.ok) throw new Error(data.error || 'HTTP ' + response.status);
+        return data;
+    }
+    panel.addEventListener('toggle', async () => {
+        if (!panel.open || sources || inFlight) return;
+        inFlight = true;
+        results.textContent = 'Cargando ámbitos…';
+        try {
+            ({ sources } = await read(panel.dataset.scopes));
+            for (const scope of sources) selector.append(new Option(scope.label, scope.folder_id));
+            try {
+                const saved = localStorage.getItem('multimedia-inventory-scope');
+                const scope = sources.find(item => [item.root_id, item.relative_path].join('|') === saved);
+                if (scope) selector.value = String(scope.folder_id);
+            } catch (_) {
+                // The selector also works when storage is disabled.
+            }
+            selector.disabled = submit.disabled = !sources.length;
+            results.textContent = sources.length ? '' : 'No hay ámbitos con un manifiesto activo.';
+        } catch (error) {
+            results.textContent = 'No se pudieron cargar los ámbitos. ' + error.message;
+        } finally {
+            inFlight = false;
+        }
+    });
+    form.addEventListener('submit', async event => {
+        event.preventDefault();
+        const scope = sources?.find(item => String(item.folder_id) === selector.value);
+        if (!scope || inFlight) return;
+        submit.disabled = selector.disabled = inFlight = true;
+        results.textContent = 'Consultando grupos visuales…';
+        try {
+            const params = new URLSearchParams({
+                root_id: scope.root_id, generation: scope.generation, folder_id: scope.folder_id,
+                level: document.getElementById('visualReviewLevel').value
+            });
+            const { groups } = await read(panel.dataset.groups + '?' + params);
+            results.replaceChildren();
+            if (!groups.length) results.textContent = 'No hay grupos para este umbral.';
+            for (const group of groups) {
+                const card = document.createElement('article');
+                card.className = 'border rounded p-2 mb-2';
+                const title = document.createElement('strong');
+                title.textContent = (group.kind === 'visual_duplicate' ? 'Duplicados visuales' : 'Imágenes similares') +
+                    ' · ' + group.file_count + ' archivos';
+                const distance = document.createElement('div');
+                distance.className = 'small text-muted';
+                distance.textContent = 'Distancia máxima: pHash ' + group.max_phash_distance + ' / dHash ' + group.max_dhash_distance;
+                const files = document.createElement('div');
+                files.textContent = group.files.map(file => file.filename).join(' · ');
+                card.append(title, distance, files);
+                results.append(card);
+            }
+        } catch (error) {
+            results.textContent = 'No se pudo consultar la similitud. ' + error.message;
+        } finally {
+            submit.disabled = selector.disabled = inFlight = false;
+        }
+    });
 });

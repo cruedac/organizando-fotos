@@ -13,6 +13,8 @@ from time import monotonic
 from flask import current_app
 from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
+from app.services.multimedia_diagnostics import classify_warning
+from app.services.multimedia_places import nearby_place
 
 from app import db
 from app.models.multimedia import MultimediaDiscoveryJob, MultimediaFile, MultimediaMetadata, MultimediaRoot
@@ -118,8 +120,10 @@ def _number(value, integer):
     return number
 
 
-def _bounded_payload(tags, dates):
+def _bounded_payload(tags, dates, location=None):
     payload = {'groups': {}, 'date_candidates': [], 'warning_count': 0, 'truncated': False}
+    if location:
+        payload['location_name'] = location
     for date in dates:
         if len(payload['date_candidates']) >= 12:
             payload['truncated'] = True
@@ -127,7 +131,7 @@ def _bounded_payload(tags, dates):
         payload['date_candidates'].append({
             key: value[:128] if isinstance(value, str) else value for key, value in date.items()
         })
-        if len(json.dumps(payload, ensure_ascii=True)) > MAX_RECORD_BYTES - 64:
+        if len(json.dumps(payload, ensure_ascii=True)) > MAX_RECORD_BYTES - 768:
             payload['date_candidates'].pop()
             payload['truncated'] = True
             break
@@ -135,6 +139,11 @@ def _bounded_payload(tags, dates):
         group, _, name = key.rpartition(':')
         if name == 'Warning':
             payload['warning_count'] += 1
+            warnings = payload.setdefault('warning_categories', {})
+            category, example = classify_warning(value)
+            warnings[category] = warnings.get(category, 0) + 1
+            if example:
+                payload.setdefault('warning_examples', {}).setdefault(category, example)
         if name in ('Warning', 'Error') or not group or group.startswith('System'):
             continue
         try:
@@ -147,7 +156,7 @@ def _bounded_payload(tags, dates):
             continue
         group_tags = payload['groups'].setdefault(group, {})
         group_tags[name] = value
-        if len(json.dumps(payload, ensure_ascii=True)) > MAX_RECORD_BYTES - 64:
+        if len(json.dumps(payload, ensure_ascii=True)) > MAX_RECORD_BYTES - 768:
             del group_tags[name]
             if not group_tags:
                 del payload['groups'][group]
@@ -188,8 +197,15 @@ def _normalize_record(tags):
         fields['altitude_m'] = -abs(fields['altitude_m'])
     dates = capture_dates(tags)
     fields.update(_capture_fields(dates))
-    fields['payload'] = _bounded_payload(tags, dates)
-    meaningful = dates or any(value is not None for key, value in fields.items()
+    parts = [first(names) for names in (
+        ('Location', 'Sub-location'), ('City',), ('State', 'Province-State'),
+        ('Country', 'Country-PrimaryLocationName'),
+    )]
+    names = dict.fromkeys(part.strip() for part in parts if isinstance(part, str) and part.strip())
+    location = ', '.join(names)[:240] if names and any(isinstance(p, str) and p.strip() for p in parts[:2]) else None
+    location = location or nearby_place(fields['latitude'], fields['longitude']) or ', '.join(names)[:240]
+    fields['payload'] = _bounded_payload(tags, dates, location)
+    meaningful = location or dates or any(value is not None for key, value in fields.items()
                               if key not in ('file_type', 'payload'))
     meaningful = meaningful or any(
         key.startswith(('XMP:', 'IPTC:')) for key in tags
@@ -264,6 +280,16 @@ def _known_hashes(records):
     }
 
 
+def _fill_missing_place(row):
+    payload = row.payload or {}
+    if row.status == 'processed' and not payload.get('location_name'):
+        name = nearby_place(row.latitude, row.longitude)
+        if name:
+            row.payload = dict(payload, location_name=name)
+            return True
+    return False
+
+
 def _save(row, record, version, status, sha=None, error=None, fields=None):
     row.status = status
     row.error_code = error
@@ -275,6 +301,7 @@ def _save(row, record, version, status, sha=None, error=None, fields=None):
     row.processed_at = datetime.utcnow()
     for field in RESULT_FIELDS:
         setattr(row, field, (fields or {}).get(field))
+    _fill_missing_place(row)
 
 
 def _reuse_content(sha, version):
@@ -286,21 +313,27 @@ def _reuse_content(sha, version):
     return None
 
 
-def _process_batch(records, root, version, executable, timeout, force, process_options):
+def _process_batch(records, root, version, executable, timeout, force, process_options, control=None):
     rows = {row.path: row for row in MultimediaMetadata.query.filter(
         MultimediaMetadata.origin == 'embedded',
         MultimediaMetadata.path.in_([record.path for record in records]),
     ).all()}
     hashes = _known_hashes(records)
+    cached_by_sha = {}
+    for row in rows.values():
+        db.session.expunge(row)
+    db.session.rollback()
+    updates = []
     ready = {}
     counts = {'processed': 0, 'no_metadata': 0, 'outdated': 0, 'error': 0, 'reused': 0}
     outcomes = []
     for record in records:
+        if control:
+            control.current_file_id = record.id
         path = Path(record.path)
         row = rows.get(record.path)
         if row is None:
             row = MultimediaMetadata(path=record.path, origin='embedded')
-            db.session.add(row)
         expected = (record.size_bytes, record.mtime_ns)
         indexed = hashes.get(record.path)
         sha = indexed[2] if indexed and indexed[:2] == expected else None
@@ -310,11 +343,13 @@ def _process_batch(records, root, version, executable, timeout, force, process_o
             observed = _snapshot(path, root)
         except (OSError, RuntimeError, ValueError):
             _save(row, record, version, 'error', error='file_unavailable')
+            updates.append(row)
             counts['error'] += 1
             outcomes.append((record.id, 'error', 'file_unavailable', 0))
             continue
         if observed != expected:
             _save(row, record, version, 'outdated', error='manifest_changed')
+            updates.append(row)
             counts['outdated'] += 1
             outcomes.append((record.id, 'error', 'manifest_changed', 0))
             continue
@@ -323,26 +358,38 @@ def _process_batch(records, root, version, executable, timeout, force, process_o
             and row.exiftool_version == version and (row.size_bytes, row.mtime_ns) == expected
             and (row.sha256 is None or sha == row.sha256)
         ):
+            if _fill_missing_place(row):
+                updates.append(row)
             counts['reused'] += 1
             outcomes.append((record.id, 'reused', None, (row.payload or {}).get('warning_count', 0)))
             continue
-        # Complete populated rows before enabling ORM autoflush for this lookup.
-        with db.session.no_autoflush:
-            cached = None if force else _reuse_content(sha, version)
+        if not force and sha and sha not in cached_by_sha:
+            candidate = _reuse_content(sha, version)
+            cached_by_sha[sha] = None if candidate is None else (
+                candidate.status, {field: getattr(candidate, field) for field in RESULT_FIELDS})
+            db.session.rollback()
+        cached = cached_by_sha.get(sha)
         if cached is not None:
-            fields = {field: getattr(cached, field) for field in RESULT_FIELDS}
-            status = cached.status
+            status, fields = cached
             _save(row, record, version, status, sha=sha, fields=fields)
+            updates.append(row)
             counts['reused'] += 1
             outcomes.append((record.id, 'reused', None, (row.payload or {}).get('warning_count', 0)))
             continue
         ready[record.path] = (record, row, sha)
 
+    if control:
+        control.phase = 'exiftool'
+        control.current_file_id = None
     extracted = (
         _extract_paths(executable, [Path(path) for path in ready], timeout, process_options)
         if ready else {}
     )
+    if control:
+        control.phase = 'normalize_results'
     for path, (record, row, sha) in ready.items():
+        if control:
+            control.current_file_id = record.id
         tags, error = extracted[path]
         fields = {}
         try:
@@ -365,10 +412,11 @@ def _process_batch(records, root, version, executable, timeout, force, process_o
             # Keep its result for this path, without claiming the old SHA.
             sha = None
         _save(row, record, version, status, sha if status in REUSABLE else None, error, fields)
+        updates.append(row)
         counts[status] += 1
         outcome = 'error' if status == 'outdated' else status
         outcomes.append((record.id, outcome, error, (row.payload or {}).get('warning_count', 0)))
-    return counts, hashes, outcomes
+    return counts, hashes, outcomes, updates
 
 
 def extract_metadata(discovery_root_id, discovery_generation, discovery_folder_id, *, force=False,
@@ -404,6 +452,7 @@ def extract_metadata(discovery_root_id, discovery_generation, discovery_folder_i
         {'poll': control.poll, 'process_options': control.process_options,
          'abort_worker': control.abort_worker} if control else {}
     )
+    db.session.rollback()
     version = _read_version(executable, timeout, process_options)
     records = _iter_discovered_files(
         discovery_root_id, discovery_generation, manifest['folder_ids'],
@@ -416,10 +465,14 @@ def extract_metadata(discovery_root_id, discovery_generation, discovery_folder_i
                 batch = control.prepare(batch)
                 if not batch:
                     continue
-            counts, hashes, outcomes = _process_batch(
-                batch, root, version, executable, timeout, force, process_options,
+            if control:
+                control.phase = 'extraction'
+                control.current_file_id = batch[0].id
+            counts, hashes, outcomes, updates = _process_batch(
+                batch, root, version, executable, timeout, force, process_options, control,
             )
             if control:
+                control.phase = 'checkpoint'
                 control.before_commit()
             # Serialize the write against promotion and reset without holding a
             # write lock while the external process is running.
@@ -438,14 +491,17 @@ def extract_metadata(discovery_root_id, discovery_generation, discovery_folder_i
                     raise MetadataError('inventory_changed_during_extraction')
             if active is None:
                 raise MetadataError('active_manifest_changed')
+            db.session.add_all(updates)
             if control:
+                control.phase = 'write_checkpoint'
                 control.checkpoint(outcomes)
+                control.phase = 'commit'
             db.session.commit()
             for status, count in counts.items():
                 summary[status] += count
-    except SQLAlchemyError:
+    except SQLAlchemyError as exc:
         db.session.rollback()
-        raise MetadataError('metadata_persistence_error') from None
+        raise MetadataError('metadata_persistence_error') from exc
     except Exception:
         db.session.rollback()
         raise

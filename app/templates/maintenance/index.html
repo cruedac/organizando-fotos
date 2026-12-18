@@ -33,6 +33,7 @@
                     <div class="text-lg-end">
                         <p class="mb-1"><strong>Total de tablas:</strong> {{ table_count }}</p>
                         <button class="btn btn-outline-primary" id="openBackupModal">Crear copia de seguridad</button>
+                        <a class="btn btn-outline-danger" href="{{ url_for('maintenance.operate_table', table_name='multimedia_file', _anchor='reset-multimedia-inventory') }}">Vaciar datos del inventario multimedia</a>
                     </div>
                 </div>
                 <hr>

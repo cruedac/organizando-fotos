@@ -1,12 +1,16 @@
 """Dispatch durable SHA-256 requests after a discovery is promoted."""
 
 from pathlib import Path
-from threading import Lock
+from threading import Lock, Thread
+from time import sleep
 
+from sqlalchemy.exc import OperationalError
 from app import db
 from app.models.multimedia import MultimediaDiscoveryJob, MultimediaFolder, MultimediaIndexJob, MultimediaRoot
-from app.services.multimedia_indexer import IndexJobConflict, create_index_job, resume_index_job, start_index_thread
-from app.services.multimedia_operation_lock import release_operation_lock
+from app.services.multimedia_index_jobs import (
+    IndexJobConflict, create_index_job, index_waiting_for_lock, recover_expired_index_jobs,
+)
+from app.services.multimedia_index_worker import start_index_process
 
 _dispatch_lock = Lock()
 
@@ -32,6 +36,8 @@ def _start_automatic_sha(app, discovery_id):
         if job is None:
             if root is None or root.active_generation != discovery.generation:
                 raise ValueError('La generación del descubrimiento ya no está activa.')
+            if index_waiting_for_lock(root.root_path):
+                return
             folder = MultimediaFolder.query.filter_by(
                 root_id=root.id, discovery_generation=discovery.generation,
                 path=discovery.automatic_sha_path,
@@ -44,29 +50,17 @@ def _start_automatic_sha(app, discovery_id):
                 discovery_root_id=root.id, discovery_generation=discovery.generation,
                 discovery_folder_id=folder.id, automatic_discovery_job_id=discovery_id,
             )
-        elif job.status == 'interrupted' and job.started_at is None:
-            if MultimediaIndexJob.query.filter_by(active_lock='inventory').first():
-                return
-            job = resume_index_job(job.id, operation_root=Path(root.root_path))
         if job is not None and job.status == 'pending':
-            start_index_thread(app, job.id)
-    except IndexJobConflict:
+            start_index_process(app, job.id)
+    except (IndexJobConflict, OperationalError):
         db.session.rollback()
     except Exception as exc:
         db.session.rollback()
         linked_job = automatic_sha_job(discovery_id)
-        if job is None and linked_job is not None:
-            # A concurrent dispatcher won the unique index.
-            return
         if linked_job is not None:
-            updated = MultimediaIndexJob.query.filter_by(
-                id=linked_job.id, status='pending',
-            ).update({
-                'status': 'interrupted', 'active_lock': None,
-                'lease_expires_at': None, 'phase': 'worker_lost',
-            }, synchronize_session=False)
-            if updated:
-                release_operation_lock(linked_job.scan_token)
+            # Only the launcher may terminate a claimed attempt. Leave it recoverable.
+            app.logger.exception('No se pudo despachar el SHA del descubrimiento %s', discovery_id)
+            return
         discovery = db.session.get(MultimediaDiscoveryJob, discovery_id)
         if discovery is not None:
             discovery.automatic_sha_error = str(exc)[:1000]
@@ -76,6 +70,7 @@ def _start_automatic_sha(app, discovery_id):
 
 def recover_automatic_sha(app):
     with _dispatch_lock:
+        recover_expired_index_jobs()
         pending = MultimediaDiscoveryJob.query.outerjoin(
             MultimediaIndexJob,
             MultimediaIndexJob.automatic_discovery_job_id == MultimediaDiscoveryJob.id,
@@ -86,11 +81,30 @@ def recover_automatic_sha(app):
             (
                 MultimediaIndexJob.id.is_(None)
                 | (MultimediaIndexJob.status == 'pending')
-                | (
-                    (MultimediaIndexJob.status == 'interrupted')
-                    & MultimediaIndexJob.started_at.is_(None)
-                )
             ),
         ).with_entities(MultimediaDiscoveryJob.id).order_by(MultimediaDiscoveryJob.id).all()
         for (discovery_id,) in pending:
             _start_automatic_sha(app, discovery_id)
+
+
+def start_sha_supervisor(app):
+    """Reconcile durable intents even when the previous Flask parent has exited."""
+    if app.testing:
+        return
+
+    def observe():
+        from app.services.multimedia_metadata_jobs import recover_metadata_jobs
+        from app.services.visual_indexer import recover_expired_visual_jobs
+
+        while True:
+            sleep(15)
+            with app.app_context():
+                try:
+                    recover_metadata_jobs()
+                    recover_expired_visual_jobs()
+                    recover_automatic_sha(app)
+                except OperationalError:
+                    db.session.rollback()
+                    app.logger.warning('Se reintentará la supervisión multimedia tras una incidencia SQLite.')
+
+    Thread(target=observe, name='sha-supervisor', daemon=True).start()

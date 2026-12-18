@@ -1,4 +1,5 @@
 import os
+from pathlib import Path
 
 # Hacer opcional python-dotenv para entornos limitados
 try:
@@ -16,11 +17,13 @@ class Config:
     
     # Configuración de la base de datos
     BASEDIR = os.path.abspath(os.path.dirname(__file__))
-    SQLALCHEMY_DATABASE_URI = f"sqlite:///{os.path.join(BASEDIR, 'data', 'multimedia.db')}"
+    SQLITE_DATABASE_OVERRIDE = os.getenv('ORGANIZANDOFOTOS_DB_PATH')
+    SQLITE_DATABASE_PATH = (
+        Path(os.path.expandvars(SQLITE_DATABASE_OVERRIDE)).expanduser().resolve()
+        if SQLITE_DATABASE_OVERRIDE else Path(BASEDIR) / 'data' / 'multimedia.db'
+    )
+    SQLALCHEMY_DATABASE_URI = f"sqlite:///{SQLITE_DATABASE_PATH.as_posix()}"
     SQLALCHEMY_TRACK_MODIFICATIONS = False
-    SQLALCHEMY_ENGINE_OPTIONS = {
-        'connect_args': {'timeout': 30},
-    }
     
     # Configuración de archivos
     # Permite analizar vídeos/fotos pesados sin abortar la petición (1 GB)

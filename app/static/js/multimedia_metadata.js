@@ -1,4 +1,4 @@
-function initMultimediaMetadata(requestJson, displayStatus) {
+function initMultimediaMetadata(requestJson, displayStatus, coverageTimeout) {
     const element = (id) => document.getElementById('metadata' + id);
     const panel = element('Panel');
     const states = {
@@ -136,11 +136,16 @@ function initMultimediaMetadata(requestJson, displayStatus) {
         element('JobDetails').textContent = [
             job.current_folder ? 'Carpeta ' + job.current_folder : null,
             job.current_batch ? 'Lote ' + job.current_batch : null,
+            job.last_confirmed_batch != null ? 'Último lote confirmado ' + job.last_confirmed_batch : null,
             'Tiempo ' + job.elapsed_seconds + ' s',
             job.files_per_second != null ? job.files_per_second + ' archivos/s' : null,
             job.eta_seconds != null ? 'Restan aprox. ' + job.eta_seconds + ' s' : null,
             'Último heartbeat ' + dateText(job.heartbeat_at),
-            job.reason ? reasonText(job.reason) : null
+            job.reason ? reasonText(job.reason) : null,
+            job.diagnostic ? [
+                job.diagnostic.phase, job.diagnostic.exception, job.diagnostic.message,
+                job.diagnostic.sqlite_name, job.diagnostic.file_id ? 'Archivo #' + job.diagnostic.file_id : null
+            ].filter(Boolean).join(' · ') : null
         ].filter(Boolean).join(' · ');
     }
 
@@ -181,11 +186,12 @@ function initMultimediaMetadata(requestJson, displayStatus) {
     function refresh() {
         const loadingScope = needsOverview || !active(job);
         const params = new URLSearchParams({
-            root_id: source.root_id, generation: source.generation, path: source.relative_path, page: page
+            root_id: source.root_id, generation: source.generation, folder_id: source.folder_id,
+            path: source.relative_path, page: page
         });
         const target = loadingScope ? panel.dataset.overviewUrl + '?' + params
             : byId(panel.dataset.jobUrl, job.id);
-        return perform(() => requestJson(target), (data) => {
+        return perform(() => requestJson(target, loadingScope ? { timeoutMs: coverageTimeout } : undefined), (data) => {
             if (loadingScope) {
                 overview = data;
                 needsOverview = false;
@@ -250,8 +256,8 @@ function initMultimediaMetadata(requestJson, displayStatus) {
         }, showConnectionIssue);
     }
 
-    element('Start').addEventListener('click', () => {
-        const force = element('Force').checked;
+    function start(force) {
+        if (!source || busy) return;
         if (force && !window.confirm('¿Volver a extraer los metadatos de todos los archivos del alcance seleccionado?')) return;
         element('Force').checked = false;
         action(panel.dataset.startUrl, {
@@ -261,7 +267,8 @@ function initMultimediaMetadata(requestJson, displayStatus) {
                 relative_path: source.relative_path, force: force
             })
         });
-    });
+    }
+    element('Start').addEventListener('click', () => start(element('Force').checked));
     element('Stop').addEventListener('click', () => action(byId(panel.dataset.stopUrl, job.id), { method: 'POST' }));
     element('Resume').addEventListener('click', () => action(byId(panel.dataset.resumeUrl, job.id), { method: 'POST' }));
     element('Errors').addEventListener('click', () => loadErrors(0));
@@ -271,6 +278,9 @@ function initMultimediaMetadata(requestJson, displayStatus) {
     element('Refresh').addEventListener('click', () => navigate(page));
 
     return {
+        startNormal() {
+            start(false);
+        },
         setSource(next) {
             if (scopeKey(next) === scopeKey(source)) return;
             revision += 1;

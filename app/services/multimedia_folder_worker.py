@@ -9,21 +9,25 @@ import traceback
 from flask import Flask
 
 from app import db
+from app.sqlite_runtime import init_sqlite, require_existing_database
 from app.models.multimedia import MultimediaDiscoveryJob
 from app.services.multimedia_folder_discovery import run_discovery_job
 
 
-def _create_worker_app(database_uri: str) -> Flask:
+def _create_worker_app(database_uri: str, *, existing_only=False) -> Flask:
     app = Flask(__name__)
     app.config.update(
         SQLALCHEMY_DATABASE_URI=database_uri,
         SQLALCHEMY_TRACK_MODIFICATIONS=False,
-        SQLALCHEMY_ENGINE_OPTIONS={'connect_args': {'timeout': 30}},
         TESTING=False,
     )
     if log_dir := os.environ.get('MULTIMEDIA_WORKER_LOG_DIR'):
         app.config['MULTIMEDIA_WORKER_LOG_DIR'] = log_dir
     db.init_app(app)
+    with app.app_context():
+        if existing_only:
+            require_existing_database(db.engine)
+        init_sqlite(db.engine)
     return app
 
 
@@ -36,7 +40,7 @@ def run_worker(
     app = None
     operation = 'inicializar Flask y la conexión SQLite'
     try:
-        app = _create_worker_app(database_uri)
+        app = _create_worker_app(database_uri, existing_only=True)
         operation = 'esperar a que Flask registre la identidad del worker'
         deadline = time.monotonic() + 30
         last_observed_state = 'trabajo no consultado'

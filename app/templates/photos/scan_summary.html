@@ -45,12 +45,16 @@
         </div>
     </div>
 
+    <p class="small" data-scan-inventory="{{ url_for('photos.multimedia_explorer.scan_inventory') }}">
+        El inventario actual incluye las subcarpetas registradas. Las cifras muestran resultados vigentes sobre archivos aplicables.
+        EXIF incluye archivos revisados sin metadatos. El análisis visual cuenta imágenes con SHA-256 vigente.
+    </p>
     <div class="row" id="summariesContainer">
         {% for summary in summaries %}
         <div class="col-md-6 mb-4">
             <div class="card scan-card" data-id="{{ summary.id }}">
                 <div class="card-header d-flex justify-content-between align-items-center">
-                    <span class="status-badge status-{{ summary.status or 'unknown' }}">{{ (summary.status or 'Desconocido')|title }}</span>
+                    <span class="status-badge status-{{ summary.status or 'unknown' }} text-dark">{{ {'completed': 'Escaneo completado', 'failed': 'Escaneo fallido', 'pending': 'Escaneo pendiente', 'in_progress': 'Escaneo en curso'}.get(summary.status, 'Estado desconocido') }}</span>
                     <small>
                         {% if summary.scan_date %}
                             {{ summary.scan_date.strftime('%Y-%m-%d %H:%M') }}
@@ -60,7 +64,12 @@
                     </small>
                 </div>
                 <div class="card-body">
-                    <h5 class="card-title">{{ summary.directory or 'Sin directorio' }}</h5>
+                    <h5 class="card-title text-break">{{ summary.path or summary.directory or 'Sin directorio' }}</h5>
+                    <div class="mb-3 small border rounded p-2">
+                        <strong>Inventario actual</strong>
+                        <div data-scan-id="{{ summary.id }}">Consultando inventario…</div>
+                    </div>
+                    <small>Progreso del escaneo guardado</small>
                     <div class="progress mb-3">
                         {% set total = summary.total_files or 0 %}
                         {% set processed = summary.processed_files or 0 %}
@@ -132,6 +141,7 @@
                     </div>
                 </div>
                 <div class="card-footer">
+                    <a class="btn btn-sm btn-outline-primary" href="{{ url_for('photos.duplicate_review_page', reference='summary-' ~ summary.id) }}">Buscar duplicados</a>
                     <a href="{{ url_for('photos.scan_summary_detail', id=summary.id) }}" class="btn btn-sm btn-outline-info">
                         <i class="bi bi-info-circle"></i> Detalle
                     </a>
@@ -155,14 +165,16 @@
                     <th scope="col">Número de imágenes</th>
                     <th scope="col">Tamaño</th>
                     <th scope="col">Fecha de escaneo</th>
-                    <th scope="col">Detalle</th>
+                    <th scope="col">Consultas</th>
                     <th scope="col" class="summary-actions-column d-none">Acciones</th>
                 </tr>
             </thead>
             <tbody>
                 {% for summary in summaries %}
                 <tr>
-                    <td class="text-break">{{ summary.path or summary.directory or 'Sin directorio' }}</td>
+                    <td class="text-break">{{ summary.path or summary.directory or 'Sin directorio' }}
+                        <div class="small mt-1" data-scan-id="{{ summary.id }}">Consultando inventario…</div>
+                    </td>
                     <td>{{ summary.num_images or 0 }}</td>
                     <td>{{ summary.total_size_formatted }}</td>
                     <td>
@@ -176,6 +188,7 @@
                         <a href="{{ url_for('photos.scan_summary_detail', id=summary.id) }}" class="btn btn-sm btn-outline-info">
                             Detalle
                         </a>
+                        <a class="btn btn-sm btn-outline-primary" href="{{ url_for('photos.duplicate_review_page', reference='summary-' ~ summary.id) }}">Buscar duplicados</a>
                     </td>
                     <td class="summary-actions-column text-nowrap d-none">
                         <button type="button" class="btn btn-sm btn-outline-secondary me-1 mb-1" title="Actualizar">Actualizar</button>
@@ -247,6 +260,7 @@
 {% endblock %}
 
 {% block scripts %}
+<script defer src="{{ url_for('static', filename='js/scan_inventory.js') }}"></script>
 <script>
 document.addEventListener('DOMContentLoaded', function() {
     const modeButtons = {

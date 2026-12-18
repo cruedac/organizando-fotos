@@ -4,7 +4,9 @@
 
 {% block content %}
 <main class="container py-3" id="duplicateReview"
+      data-reference="{{ request.args.get('reference', '') }}"
       data-groups-url="{{ url_for('photos.get_duplicate_review_groups') }}"
+      data-folder-url="{{ url_for('photos.open_duplicate_folder', file_id=0) }}"
       data-review-url="{{ url_for('photos.save_duplicate_review', digest='__digest__') }}"
       data-thumbnail-url="{{ url_for('photos.get_duplicate_thumbnail', file_id=0) }}">
     <div class="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-3">
@@ -15,10 +17,45 @@
         <a class="btn btn-outline-secondary" href="{{ url_for('photos.inventory_dashboard') }}">Volver al inventario</a>
     </div>
 
+    {% if reference_path %}
+    <section class="card card-body mb-3">
+        <h2 class="h5">Carpeta de referencia</h2>
+        <strong class="text-break">{{ reference_path }}</strong>
+        <p class="mb-1">Se comparan esta carpeta y sus subcarpetas con todo el inventario. Cada grupo incluye al menos una copia de la carpeta de referencia.</p>
+        <p id="duplicateCoverage" class="small mb-2">Consultando los SHA-256 disponibles…</p>
+        <div><a class="btn btn-sm btn-outline-secondary" href="{{ url_for('photos.duplicate_review_page') }}">Ver todos los duplicados</a></div>
+    </section>
+    {% endif %}
     <div class="alert alert-info">
         Las copias de un grupo tienen contenido idéntico. La aplicación no elige automáticamente cuál conservar.
         Marcar una copia como candidata no borra, mueve ni cambia ningún archivo.
     </div>
+
+    {% if visual_enabled and not reference_path %}
+    <details class="card mb-3" id="visualReview"
+             data-scopes="{{ url_for('photos.get_discovery_analysis_sources', workspace=1) }}"
+             data-groups="{{ url_for('photos.get_inventory_dashboard_visual_groups') }}">
+        <summary class="card-header">Similitud visual</summary>
+        <div class="card-body">
+            <form class="row g-2 align-items-end mb-3" id="visualReviewForm">
+                <div class="col-md-6">
+                    <label class="form-label" for="visualReviewScope">Biblioteca o ámbito</label>
+                    <select class="form-select" id="visualReviewScope" required disabled></select>
+                </div>
+                <div class="col-md-3">
+                    <label class="form-label" for="visualReviewLevel">Umbral</label>
+                    <select class="form-select" id="visualReviewLevel">
+                        <option value="moderate">Moderada</option>
+                        <option value="high">Alta</option>
+                        <option value="very_high">Muy alta</option>
+                    </select>
+                </div>
+                <div class="col-md-3"><button class="btn btn-primary" type="submit" disabled>Consultar similitud</button></div>
+            </form>
+            <div id="visualReviewResults" aria-live="polite"></div>
+        </div>
+    </details>
+    {% endif %}
 
     <section class="row g-3 mb-4" aria-label="Resumen de duplicados">
         <div class="col-6 col-lg"><div class="border rounded p-3 h-100"><span class="small text-muted">Grupos</span><div class="fs-4" data-summary="group_count">—</div></div></div>
@@ -86,6 +123,21 @@
                     <button class="btn btn-outline-primary" type="button" id="refreshDuplicateGroups">Actualizar</button>
                 </div>
             </div>
+            {% if reference_path %}
+            <div class="border rounded p-3 mb-3">
+                <label class="form-label fw-bold" for="duplicateTarget">Marcar candidatas a borrado</label>
+                <div class="d-flex flex-wrap gap-2">
+                    <select class="form-select w-auto mw-100" id="duplicateTarget">
+                        <option value="">Selecciona una ubicación</option>
+                        <option value="reference">Todas las de «Carpeta de referencia»</option>
+                        <option value="other">Todas las de «Otra ubicación»</option>
+                    </select>
+                    <button class="btn btn-primary" type="button" id="duplicateApply" disabled>Marcar candidatas</button>
+                </div>
+                <p class="small text-muted mt-2 mb-0">Se incluyen todas las páginas filtradas. Se conserva la copia de la ubicación opuesta si es la única posible. Se respetan las decisiones guardadas y se omiten los grupos ambiguos. No se borra ningún archivo.</p>
+                <div id="duplicateOutcome" class="mt-1" role="status"></div>
+            </div>
+            {% endif %}
             <div id="duplicateReviewError" class="alert alert-danger d-none" role="alert"></div>
             <div id="duplicateGroups" aria-live="polite"></div>
             <div class="d-flex justify-content-between align-items-center mt-3">
@@ -99,5 +151,5 @@
 {% endblock %}
 
 {% block scripts %}
-<script src="{{ url_for('static', filename='js/duplicate_review.js') }}"></script>
+<script src="{{ url_for('static', filename='js/duplicate_review.js', v='20261218-1') }}"></script>
 {% endblock %}

@@ -1,6 +1,7 @@
 """Dedicated metadata process and ExifTool child containment."""
 
 import ctypes
+from datetime import datetime
 import json
 import os
 from pathlib import Path
@@ -11,11 +12,12 @@ from threading import Thread
 from time import monotonic, sleep
 
 from app import db
+from app.sqlite_runtime import sqlite_contention
 from app.models.multimedia import MultimediaMetadataJob
 from app.services.multimedia_folder_worker import _create_worker_app
 from app.services.multimedia_metadata import MetadataError
 from app.services.multimedia_metadata_jobs import (
-    _begin_write, finish_metadata_job, recover_metadata_jobs, run_metadata_job,
+    LEASE, _begin_write, finish_metadata_job, recover_metadata_jobs, run_metadata_job,
 )
 from app.services.multimedia_worker_process import process_start_identity, worker_python_executable
 
@@ -88,12 +90,18 @@ def start_metadata_process(app, job_id):
         raise MetadataError('job_not_pending')
     token = job.scan_token
     process = None
+    claimed = False
     try:
         _begin_write()
         job = db.session.get(MultimediaMetadataJob, job_id, populate_existing=True)
-        if job is None or job.status != 'pending' or job.scan_token != token or job.worker_pid:
+        if (job is None or job.status != 'pending' or job.scan_token != token
+                or job.worker_pid or job.heartbeat_at is not None):
             db.session.rollback()
             return
+        job.heartbeat_at = job.updated_at = datetime.utcnow()
+        job.lease_expires_at = job.heartbeat_at + LEASE
+        db.session.commit()
+        claimed = True
         environment = os.environ.copy()
         environment['MULTIMEDIA_METADATA_DATABASE_URI'] = db.engine.url.render_as_string(hide_password=False)
         environment['MULTIMEDIA_METADATA_SETTINGS'] = json.dumps({key: app.config[key] for key in SETTINGS})
@@ -107,16 +115,26 @@ def start_metadata_process(app, job_id):
         identity = process_start_identity(process.pid)
         if identity is None or process.poll() is not None:
             raise MetadataError('worker_identity_unverified')
+        _begin_write()
+        job = db.session.get(MultimediaMetadataJob, job_id, populate_existing=True)
+        if job is None or job.status != 'pending' or job.scan_token != token or job.worker_pid:
+            db.session.rollback()
+            # The worker exits on a missing or invalid attempt registration.
+            return
         job.worker_pid = process.pid
         job.worker_process_started_at = identity
         db.session.commit()
-    except Exception:
+    except Exception as exc:
         db.session.rollback()
+        if not claimed:
+            raise
         if process is not None:
             if process.poll() is None:
                 # This handle is from Popen and the child has not been registered.
                 process.kill()
             process.wait()
+        if sqlite_contention(exc):
+            raise
         finish_metadata_job(job_id, token, 'failed', 'worker_start_failed')
         raise MetadataError('worker_start_failed') from None
 
@@ -132,7 +150,7 @@ def start_metadata_process(app, job_id):
 
 
 def worker_main(job_id, token):
-    app = _create_worker_app(os.environ['MULTIMEDIA_METADATA_DATABASE_URI'])
+    app = _create_worker_app(os.environ['MULTIMEDIA_METADATA_DATABASE_URI'], existing_only=True)
     app.config.update(json.loads(os.environ['MULTIMEDIA_METADATA_SETTINGS']))
     deadline = monotonic() + 30
     pid = os.getpid()

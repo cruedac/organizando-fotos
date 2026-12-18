@@ -152,7 +152,7 @@ class MultimediaFolderDiscoveryTestCase(unittest.TestCase):
             self.assertIsNone(automatic_sha_job(job_id))
             self.assertEqual(Path(resume_discovery_job(job_id).automatic_sha_path), self.nested)
         run_discovery_job(self.app, job_id)
-        with self.app.app_context(), patch('app.services.multimedia_automatic_sha.start_index_thread') as start:
+        with self.app.app_context(), patch('app.services.multimedia_automatic_sha.start_index_process') as start:
             recover_automatic_sha(self.app)
             start.assert_called_once_with(self.app, automatic_sha_job(job_id).id)
 
@@ -172,7 +172,7 @@ class MultimediaFolderDiscoveryTestCase(unittest.TestCase):
         with self.app.app_context():
             self.assertIsNone(automatic_sha_job(job_id))
         startup_config = type('RestartConfig', (), dict(self.app.config))
-        with patch('app.services.multimedia_automatic_sha.start_index_thread') as start:
+        with patch('app.services.multimedia_automatic_sha.start_index_process') as start:
             restarted = create_app(startup_config)
             try:
                 with restarted.app_context():
@@ -191,14 +191,14 @@ class MultimediaFolderDiscoveryTestCase(unittest.TestCase):
         discovery = self.request_sha_after_discovery()
         job_id = discovery['id']
         run_discovery_job(self.app, job_id)
-        with self.app.app_context(), patch('app.services.multimedia_automatic_sha.start_index_thread'):
+        with self.app.app_context(), patch('app.services.multimedia_automatic_sha.start_index_process'):
             recover_automatic_sha(self.app)
             sha = automatic_sha_job(job_id)
             sha_id = sha.id
             sha.lease_expires_at = datetime.utcnow() - timedelta(seconds=1)
             db.session.commit()
         startup_config = type('RestartConfig', (), dict(self.app.config))
-        with patch('app.services.multimedia_automatic_sha.start_index_thread') as start:
+        with patch('app.services.multimedia_automatic_sha.start_index_process') as start:
             restarted = create_app(startup_config)
             try:
                 start.assert_called_once_with(restarted, sha_id)
@@ -217,7 +217,7 @@ class MultimediaFolderDiscoveryTestCase(unittest.TestCase):
             second_id = create_discovery_job(second_root_id, automatic_sha_path=path).id
         run_discovery_job(self.app, first['id'])
         run_discovery_job(self.app, second_id)
-        with patch('app.services.multimedia_automatic_sha.start_index_thread'):
+        with patch('app.services.multimedia_automatic_sha.start_index_process'):
             with self.app.app_context():
                 recover_automatic_sha(self.app)
                 first_sha_id = automatic_sha_job(first['id']).id
@@ -234,16 +234,17 @@ class MultimediaFolderDiscoveryTestCase(unittest.TestCase):
         job_id = discovery['id']
         run_discovery_job(self.app, job_id)
         with self.app.app_context():
-            with patch('app.services.multimedia_automatic_sha.start_index_thread',
-                       side_effect=RuntimeError('worker start failed')):
+            with patch('app.services.multimedia_index_worker.subprocess.Popen',
+                       side_effect=OSError('worker start failed')):
                 recover_automatic_sha(self.app)
             root = db.session.get(MultimediaRoot, discovery['root_id'])
             job = db.session.get(MultimediaDiscoveryJob, job_id)
             self.assertEqual(root.active_generation, job.generation)
             self.assertEqual(job.status, 'completed')
-            self.assertIn('worker start failed', job.automatic_sha_error)
+            self.assertIsNone(job.automatic_sha_error)
             sha = automatic_sha_job(job_id)
-            self.assertEqual(sha.status, 'interrupted')
+            self.assertIn('worker start failed', sha.error_message)
+            self.assertEqual(sha.status, 'failed')
             self.assertIsNone(sha.active_lock)
             self.assertEqual(MultimediaOperationLock.query.count(), 0)
             recover_automatic_sha(self.app)

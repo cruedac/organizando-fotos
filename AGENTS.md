@@ -8,6 +8,9 @@
 - Evitar refactorizaciones ajenas al objetivo solicitado.
 - Limitar el análisis y las pruebas al alcance necesario.
 - No ampliar una etapa sin autorización.
+- Durante el desarrollo, resolver diagnóstico, diseño e implementación en una sola actuación cuando sea viable. Priorizar una solución directa y reutilizar el código existente.
+- Validar desde la aplicación y reservar las pruebas automatizadas para operaciones críticas, persistencia, migraciones, concurrencia y protección de datos. Evitar repetir pruebas superadas, suites completas e instalaciones de prueba complejas sin justificación.
+- Resolver con autonomía las decisiones técnicas menores. Evitar subdivisiones y autorizaciones intermedias innecesarias. Limitar el consumo de tokens y mantener breves los informes y la documentación.
 
 ## Entorno técnico
 
@@ -38,6 +41,8 @@
 - Promover únicamente manifiestos completos y consistentes.
 - No considerar eliminados archivos de unidades desconectadas.
 - Los trabajos deben ser recuperables y reanudables.
+- Al arrancar, la política predeterminada de recuperación es «Preguntar al iniciar». Solo se podrán reanudar trabajos interrumpidos con autorización expresa del usuario para cada trabajo seleccionado. Esta regla se aplica a descubrimiento, SHA-256, metadatos, análisis visual y futuras miniaturas.
+- Conservar detenidos los trabajos parados voluntariamente y evitar duplicar workers que sigan activos. La recuperación de trabajos interrumpidos es independiente del inicio automático de SHA-256 tras un descubrimiento válido.
 - No utilizar tamaño y mtime como prueba criptográfica de identidad.
 
 ## Control de versiones
@@ -46,6 +51,7 @@
 - Preservar todos los cambios locales ajenos a la tarea.
 - No ejecutar git add indiscriminadamente.
 - No hacer commit, push ni cambiar de rama sin autorización.
+- En cada checkpoint expresamente autorizado, crear el commit, publicarlo en GitHub con un push normal y comprobar que el HEAD local y el de la rama remota coinciden.
 - No revertir cambios existentes sin autorización.
 - Excluir bases de datos, logs y archivos temporales de los commits.
 

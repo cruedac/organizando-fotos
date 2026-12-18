@@ -34,6 +34,7 @@
         {% endif %}
         {% if state in ('current', 'outdated') %}
         <h2 class="h5">Captura</h2>
+        {% if location_name %}<p><strong>Ubicación</strong> · {{ location_name }}</p>{% endif %}
         {{ fields([
             ('Fecha de captura', metadata.captured_at), ('Procedencia', metadata.capture_source),
             ('Desplazamiento', metadata.capture_offset), ('Equivalente UTC', metadata.captured_at_utc)
