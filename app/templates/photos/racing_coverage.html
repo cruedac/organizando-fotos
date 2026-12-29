@@ -1,0 +1,71 @@
+{% extends "base.html" %}
+{% block title %}Auditoría de cobertura · Racing{% endblock %}
+{% block content %}
+<nav class="d-flex flex-wrap gap-3 mb-3"><a href="{{url_for('.catalog')}}">← Catálogo Racing</a>
+<a href="{{url_for('.analysis')}}">Análisis automático y filtros</a>
+<a href="{{url_for('.folder_progress')}}">Trabajos por carpeta</a></nav>
+<div class="d-flex justify-content-between flex-wrap gap-2"><h1 class="h3">Auditoría de cobertura</h1>
+<div><a class="btn btn-outline-primary" href="{{url_for('.coverage')}}">Actualizar</a>
+<a class="btn btn-primary" href="{{url_for('.coverage',export='csv')}}">Exportar CSV completo</a></div></div>
+{% for kind,msg in get_flashed_messages(with_categories=true) %}<p role="alert" class="alert alert-{{kind}}">{{msg}}</p>{% endfor %}
+<section class="card p-3 my-3">
+<h2 class="h5">Alcance automático · {{totals['total'] or 0}} fotos únicas</h2>
+<div class="row g-2">
+{% for key in ['coverage','done','confirmed','error','repeat','new'] %}
+<div class="col-6 col-md-4 col-xl-2"><div class="fs-4 fw-bold">{{totals[key] or 0}}{% if key=='coverage' %} %{% endif %}</div>{{columns[key]}}</div>
+{% endfor %}</div>
+<div class="mt-2">Fotos con piloto confirmado · {{ (100*totals.confirmed/totals['total'])|round(2) if totals['total'] else 0 }} %</div>
+<p class="small mt-3 mb-0">Se cuenta cada SHA-256 una vez en el resumen y una vez por carpeta en la tabla. Los intentos incluyen errores y solicitudes de reanálisis. Una foto procesada puede seguir sin piloto. Las confirmaciones incluyen las manuales. Los archivos sin índice válido no entran en el porcentaje.</p>
+</section>
+<details class="card p-3 mb-3" {% if not enabled %}open{% endif %}>
+<summary>Recuperar lotes interrumpidos ({{runs|length}}) · Programación {{'activa' if enabled else 'en pausa'}}</summary>
+<p>Se conservan los resultados guardados. Al reanudar, el Dot recalcula los pendientes y continúa los trabajos manuales. No se conserva la lista exacta de los lotes automáticos anteriores.</p>
+{% for run in runs %}<div>Lote {{run.id}} · {{run.processed}} procesadas · {{run.errors}} errores · {{run.target-run.processed-run.errors}} sin completar entonces.
+{% if run.id!=latest %}Ya hay ejecuciones posteriores. Comprueba los pendientes actuales.{% endif %}</div>{% endfor %}
+{% if not enabled %}<form action="{{url_for('.analysis')}}" method="post">
+<input type="hidden" name="token" value="{{token}}"><button class="btn btn-primary" name="action" value="resume">Reanudar programación y recuperar pendientes</button></form>{% endif %}
+</details>
+<details class="card p-3 mb-3">
+<summary>Errores históricos por trabajo y carpeta</summary>
+<p>Se comprueba si el contenido tiene hoy un resultado guardado, incluso en otra copia. Puede existir una lectura anterior al error.</p>
+<div class="table-responsive"><table class="table table-sm">
+<thead><tr><th>Trabajo</th><th>Carpeta</th><th>Errores originales</th><th>Con resultado</th><th>Sin resultado</th></tr></thead>
+<tbody>{% for item in history %}
+<tr><td><a href="{{url_for('.folder_progress',id=item.job_id)}}">#{{item.job_id}}</a></td>
+<td class="text-break">{{item.folder}}</td><td>{{item.failures}}</td><td>{{item.covered}}</td><td>{{item.failures-item.covered}}</td></tr>
+{% else %}<tr><td colspan="5">Sin errores registrados en trabajos por carpeta.</td></tr>{% endfor %}</tbody>
+</table></div></details>
+<h2 class="h5">Cobertura por subcarpeta</h2>
+<div class="d-flex flex-wrap gap-2">
+<input id="search-route" type="search" class="form-control w-auto" aria-label="Buscar carpeta" placeholder="Buscar carpeta">
+<select id="coverage-view" class="form-select w-auto" aria-label="Mostrar carpetas">
+<option value="all">Todas las carpetas</option><option value="new">Sin intentos registrados</option>
+<option value="error">Con errores</option><option value="outside">Revisar carpetas descartadas</option>
+<option value="invalid">Sin índice válido</option></select></div>
+<p class="small mt-2">Cada botón añade a la cola solo las fotos indicadas de esa carpeta, sin subcarpetas. Se respeta la pausa. Despliega los errores para consultar el motivo.</p>
+<div class="table-responsive" style="max-height:62vh">
+<table class="table table-sm align-middle small"><thead class="sticky-top"><tr><th>Carpeta y estado</th>
+{% for title in columns.values() %}<th>{{title}}</th>{% endfor %}<th>Acciones</th></tr></thead>
+<tbody id="coverage-body">
+{% for row in rows %}
+{% set c=row.counts %}
+<tr data-tags="all {{'new' if c.new}} {{'error' if c.error}} {{'outside' if row.reason}} {{'invalid' if c.invalid}}">
+<td style="min-width:16rem;overflow-wrap:anywhere">{{row.folder}}<br><strong>{{row.reason or 'Automática'}}</strong>
+{% if row.errors %}<details><summary>Ver errores</summary>{% for msg,n in row.errors.items() %}<div>{{n}} × {{msg}}</div>{% endfor %}</details>{% endif %}</td>
+{% for key in columns %}<td>{{c[key] or 0}}</td>{% endfor %}
+<td><form method="post">
+<input type="hidden" name="token" value="{{token}}"><input type="hidden" name="folder" value="{{row.folder}}">
+{% if not row.reason and c.new %}<button class="btn btn-sm btn-outline-primary" name="action" value="new">Procesar sin intento</button>{% endif %}
+{% if c.error and row.reason in ('','Solo trabajo manual') %}<button class="btn btn-sm btn-outline-warning" name="action" value="error">Reintentar errores</button>{% endif %}
+</form></td></tr>
+{% endfor %}</tbody></table></div>
+<script>
+const routeSearch=document.getElementById('search-route'), coverageView=document.getElementById('coverage-view');
+function filterCoverage(){
+ for(const row of document.getElementById('coverage-body').rows)
+  row.hidden=!row.dataset.tags.split(' ').includes(coverageView.value) ||
+    !row.cells[0].textContent.toLowerCase().includes(routeSearch.value.toLowerCase());
+}
+routeSearch.oninput=coverageView.onchange=filterCoverage;
+</script>
+{% endblock %}

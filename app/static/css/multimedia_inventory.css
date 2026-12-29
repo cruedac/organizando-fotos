@@ -1,0 +1,80 @@
+.inventory {
+    --inventory-surface: var(--app-surface, #1b263b);
+    --inventory-border: var(--app-border, #44536b);
+    --inventory-muted: var(--app-muted, #b4c0d0);
+    max-width: 1540px;
+}
+.inventory [hidden] { display: none !important; }
+.inventory-header {
+    display: grid;
+    grid-template-columns: minmax(17rem, 1fr) auto;
+    align-items: end;
+    gap: .4rem 1rem;
+    margin-bottom: 1.1rem;
+}
+.inventory-header h1, .inventory-scope-details { grid-column: 1 / -1; }
+.inventory-scope { max-width: 49rem; }
+.inventory-links { display: flex; flex-wrap: wrap; gap: .5rem; }
+.inventory-scope-details { color: var(--inventory-muted); overflow-wrap: anywhere; }
+.inventory-indicators, .inventory-coverage, .inventory-settings {
+    display: grid;
+    gap: .7rem;
+}
+.inventory-indicators { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.inventory-coverage { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+.inventory-settings { grid-template-columns: repeat(3, minmax(0, 1fr)); align-items: start; }
+.inventory-panel, .inventory-indicator, .inventory-result {
+    border: 1px solid var(--inventory-border);
+    border-radius: .55rem;
+    background: var(--inventory-surface);
+    padding: .8rem 1rem;
+}
+.inventory-indicator { display: flex; align-items: baseline; justify-content: space-between; gap: .5rem; }
+.inventory-indicator span, .inventory-result small { color: var(--inventory-muted); }
+.inventory-indicator strong { font-size: clamp(1.05rem, 2vw, 1.65rem); font-variant-numeric: tabular-nums; }
+.inventory-result { display: flex; flex-direction: column; gap: .35rem; min-width: 0; }
+.inventory-result h2 { font-size: 1.03rem; margin: 0; }
+.inventory-result .inventory-metrics { display: flex; flex-wrap: wrap; gap: .1rem .7rem; }
+.inventory-result .inventory-result-actions { margin-top: auto; padding-top: .35rem; display: flex; gap: .4rem; flex-wrap: wrap; }
+.inventory-progress { display: flex; align-items: center; gap: .55rem; font-variant-numeric: tabular-nums; }
+.inventory-progress .progress { height: .45rem; flex: 1; background: var(--app-background, #0d1b2a); }
+.inventory-progress .progress-bar { background-color: #85b3ff; }
+.inventory-job { display: grid; grid-template-columns: minmax(12rem, 1fr) minmax(15rem, 1.15fr) minmax(9rem, auto); gap: .65rem 1rem; align-items: center; }
+.inventory-job + .inventory-job { margin-top: .55rem; }
+.inventory-job-actions { display: flex; gap: .4rem; flex-wrap: wrap; }
+.inventory-muted { color: var(--inventory-muted); }
+.inventory dialog {
+    color: var(--app-text, #e0e1dd);
+    background: var(--inventory-surface);
+    border: 1px solid var(--inventory-border);
+    border-radius: .6rem;
+    padding: 1.2rem;
+    width: min(44rem, calc(100vw - 2rem));
+    max-height: 85vh;
+}
+.inventory dialog::backdrop { background: rgb(0 0 0 / 65%); }
+#inventoryScopeBranches { max-height: 65dvh; overflow: auto; }
+#inventoryScopeBranches .scope-children { margin-left: .85rem; padding-left: .35rem; border-left: 1px solid #495e77; }
+#inventoryScopeBranches .scope-row { display: flex; align-items: center; }
+#inventoryScopeBranches .scope-arrow,
+#inventoryScopeBranches .scope-name {
+    color: inherit;
+    background: transparent;
+    border: 0;
+    border-radius: .25rem;
+    padding: .25rem;
+}
+#inventoryScopeBranches .scope-arrow { flex: 0 0 1.7rem; }
+#inventoryScopeBranches .scope-name { display: flex; gap: .45rem; flex: 1; text-align: left; overflow-wrap: anywhere; }
+#inventoryScopeBranches button:hover { background: #233952; }
+#inventoryScopeBranches .scope-name[aria-current] { background: #274c70; box-shadow: inset 3px 0 #85b3ff; }
+#inventoryBrowserItems { max-height: 40vh; overflow-y: auto; }
+#inventoryJobDetailBody { overflow-wrap: anywhere; }
+@media (max-width: 1199px) {
+    .inventory-coverage, .inventory-settings { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@media (max-width: 720px) {
+    .inventory-header, .inventory-coverage, .inventory-settings, .inventory-job { grid-template-columns: 1fr; }
+    .inventory-indicator { display: block; padding: .6rem; }
+    .inventory-indicator strong { display: block; }
+}

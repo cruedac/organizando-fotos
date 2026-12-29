@@ -1,0 +1,12 @@
+{% if reassign %}
+<div class="col-12 sticky-top">
+  <form method="post" id="bulk" class="card shadow-sm p-2 flex-row flex-wrap gap-3 align-items-center">
+    <input type="hidden" name="token" value="{{ token }}">
+    {% if tab == 'pending' %}<input type="hidden" name="action" value="bulk">{% endif %}
+    <label class="d-flex align-items-center gap-2 px-2"><input type="checkbox" class="form-check-input mt-0" id="select-page"> Toda esta página</label>
+    {% if tab == 'pending' %}<button class="btn btn-success ms-auto" disabled>Confirmar seleccionadas (<span id="selection-size">0</span>)</button>
+    {% else %}<span class="ms-auto">Seleccionadas (<span id="selection-size">0</span>)</span>{% endif %}
+    <button class="btn btn-outline-primary" type="button" disabled id="reassign-page">Reasignar seleccionadas</button>
+  </form>
+</div>
+{% endif %}

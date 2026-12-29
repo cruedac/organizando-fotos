@@ -7,6 +7,8 @@
 
 ## Completado ✅
 
+- Primera versión estable 1.0.0 · inventario, Explorador, Racing, calidad, organización y copias con progreso. Véase [CHANGELOG.md](CHANGELOG.md).
+
 - ✅ **FOTOS: Barra de progreso cuando se analiza el contenido**
   - Implementado progreso en tiempo real con SSE
   - Contador de archivos por tipo (imágenes, videos, audios)
@@ -47,3 +49,7 @@
 - Integración con servicios en la nube (Google Drive, Dropbox)
 - Dashboard con gráficos y estadísticas avanzadas
 
+### Explorador Multimedia:
+- Si se amplia la foto, apareceran unos selectores de imagen siguiente e imagen anterior y se podrá navegar en ellas
+- ![alt text](image.png) --> Tendría que que añadirse un nuevo botón para calcular/recalcular el sha, exft etc..
+- Si contiene datos exif que incluyen ubicacion quiero que aparezca de alguna manera donde es con texto, es decir el nombre, y debería guardarse en la base de datos al calcular los datos

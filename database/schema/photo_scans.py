@@ -22,10 +22,15 @@ def create_table(connection):
         year INTEGER,
         month_number INTEGER,
         month_text VARCHAR(50),
-        total_size BIGINT NOT NULL DEFAULT 0
+        total_size BIGINT NOT NULL DEFAULT 0,
+        photos_scan_summary INTEGER REFERENCES photos_scan_summary(id)
     )
     """
     connection.execute(photos_scan_sql)
+    connection.execute(
+        'CREATE INDEX IF NOT EXISTS ix_photos_scan_photos_scan_summary '
+        'ON photos_scan (photos_scan_summary)'
+    )
     print("[OK] Tabla 'photos_scan' creada")
     
     # Tabla photos_scan_summary - resumen agregado por escaneo
@@ -84,9 +89,14 @@ def get_schema_info():
                     ('month_number', 'INTEGER', 'Número de mes (1-12)'),
                     ('month_text', 'VARCHAR(50)', 'Nombre del mes'),
                     ('total_size', 'BIGINT', 'Tamaño total en bytes'),
+                    ('photos_scan_summary', 'INTEGER', 'ID del resumen de escaneo asociado'),
                 ],
-                'indices': [],
-                'foreign_keys': [],
+                'indices': [
+                    ('ix_photos_scan_photos_scan_summary', 'photos_scan_summary', 'Relaciona los detalles con su resumen'),
+                ],
+                'foreign_keys': [
+                    ('photos_scan_summary', 'photos_scan_summary(id)', 'Vinculación con la cabecera del escaneo'),
+                ],
             },
             {
                 'table_name': 'photos_scan_summary',

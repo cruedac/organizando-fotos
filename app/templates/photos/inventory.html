@@ -1,0 +1,158 @@
+{% extends 'base.html' %}
+{% block title %}Inventario multimedia{% endblock %}
+{% block main_class %}container-fluid px-3 px-xl-4 mt-3{% endblock %}
+{% block styles %}
+<link rel="stylesheet" href="{{ url_for('static', filename='css/multimedia_inventory.css') }}">
+{% endblock %}
+{% block content %}
+<div class="container-fluid inventory px-0 py-2" id="inventoryDashboard"
+      data-sources="{{ url_for('photos.multimedia_explorer.roots') }}"
+      data-children="{{ url_for('photos.multimedia_explorer.children', folder_id=0) }}"
+      data-resolve="{{ url_for('photos.multimedia_explorer.resolve_folder') }}"
+      data-coverage="{{ url_for('photos.multimedia_explorer.folder_summary', folder_id=0) }}"
+      data-changes="{{ url_for('photos.multimedia_explorer.folder_changes', folder_id=0) }}"
+      data-jobs="{{ url_for('photos.get_inventory_workspace_jobs') }}"
+      data-register="{{ url_for('photos.register_inventory_discovery_root') }}"
+      data-drives="{{ url_for('photos.get_discovery_folder_browser_drives') }}"
+      data-directories="{{ url_for('photos.get_discovery_folder_browser_directories') }}"
+      data-events="{{ url_for('photos.get_multimedia_worker_activity', job_type='inventory', job_id=0) }}"
+      data-metadata-errors="{{ url_for('photos.get_multimedia_metadata_errors', job_id=0) }}"
+      data-metadata-file="{{ url_for('photos.view_multimedia_file_metadata', file_id=0) }}"
+      data-discovery-detail="{{ url_for('photos.inventory_discovery_job_detail', job_id=0) }}"
+      data-visual-enabled="{{ 'true' if visual_enabled else 'false' }}">
+    <script type="application/json" id="inventoryEndpoints">{{ {
+        'discovery': {'start': url_for('photos.start_inventory_discovery'), 'detail': url_for('photos.get_inventory_discovery_job', job_id=0), 'stop': url_for('photos.stop_inventory_discovery_job', job_id=0), 'resume': url_for('photos.resume_inventory_discovery_job', job_id=0)},
+        'inventory': {'start': url_for('photos.start_multimedia_index'), 'detail': url_for('photos.get_multimedia_index_job', job_id=0), 'stop': url_for('photos.stop_multimedia_index_job', job_id=0), 'resume': url_for('photos.resume_multimedia_index_job', job_id=0)},
+        'metadata': {'start': url_for('photos.start_multimedia_metadata'), 'detail': url_for('photos.get_multimedia_metadata_job', job_id=0), 'stop': url_for('photos.stop_multimedia_metadata_job', job_id=0), 'resume': url_for('photos.resume_multimedia_metadata_job', job_id=0)},
+        'visual': {'start': url_for('photos.start_visual_analysis'), 'detail': url_for('photos.get_visual_analysis_job', job_id=0), 'stop': url_for('photos.stop_multimedia_visual_job', job_id=0), 'resume': url_for('photos.resume_visual_analysis_job', job_id=0)}
+    } | tojson }}</script>
+    <header class="inventory-header">
+        <h1 class="h3 mb-2">Inventario multimedia</h1>
+        <div class="inventory-scope">
+            <label class="form-label mb-1" for="inventoryScope">Biblioteca</label>
+            <select id="inventoryScope" class="form-select" disabled><option>Cargando bibliotecas…</option></select>
+        </div>
+        <div class="inventory-links">
+            <a href="{{ url_for('photos.explorer_page') }}" class="btn btn-sm btn-outline-secondary">Explorador multimedia</a>
+            <a href="{{ url_for('photos.duplicate_review_page') }}" class="btn btn-sm btn-outline-secondary">Revisar duplicados</a>
+        </div>
+        <div class="d-flex flex-wrap gap-2 align-items-center inventory-scope-details">
+            <label for="inventoryScopeMode">Ámbito</label>
+            <select id="inventoryScopeMode" class="form-select form-select-sm w-auto" disabled>
+                <option value="library">Toda la biblioteca, incluidas las subcarpetas</option>
+                <option value="folder">Seleccionar una subcarpeta</option>
+            </select>
+            <button type="button" class="btn btn-sm btn-outline-secondary" id="inventorySelectFolder" hidden>Elegir subcarpeta</button>
+            <label id="inventoryDescendantsLabel" hidden><input type="checkbox" id="inventoryDescendants" checked> Incluir descendientes</label>
+        </div>
+        <div id="inventoryScopeDetails" class="inventory-scope-details small" aria-live="polite"></div>
+    </header>
+
+    <nav class="nav nav-tabs mb-3" role="tablist" aria-label="Inventario">
+        <button class="nav-link active" id="inventoryTab-summary" role="tab" aria-selected="true" aria-controls="inventory-summary" data-tab="summary" type="button">Resumen</button>
+        <button class="nav-link" id="inventoryTab-jobs" role="tab" aria-selected="false" aria-controls="inventory-jobs" tabindex="-1" data-tab="jobs" type="button">Trabajos</button>
+        <button class="nav-link" id="inventoryTab-settings" role="tab" aria-selected="false" aria-controls="inventory-settings" tabindex="-1" data-tab="settings" type="button">Configuración</button>
+    </nav>
+    <p id="inventoryMessage" class="alert alert-warning py-2" role="status" hidden></p>
+
+    <section id="inventory-summary" role="tabpanel" aria-labelledby="inventoryTab-summary">
+        <div class="inventory-indicators">
+            {% for id, label in [('folders', 'Carpetas'), ('files', 'Archivos totales'), ('media', 'Archivos multimedia')] %}
+            <div class="inventory-indicator"><span>{{ label }}</span><strong id="inventory-count-{{ id }}">—</strong></div>
+            {% endfor %}
+        </div>
+        <div class="d-flex flex-wrap justify-content-between align-items-center gap-2 my-3">
+            <div class="flex-grow-1">
+                <p class="mb-0 small" id="inventoryCoverageStatus" role="status">Cargando resumen…</p>
+                <div id="inventoryCoverageProgress"></div>
+            </div>
+            <button type="button" class="btn btn-sm btn-outline-primary" id="inventorySearch" disabled>Buscar cambios</button>
+            <button type="button" class="btn btn-sm btn-outline-secondary" id="inventoryRefresh">Actualizar resumen</button>
+        </div>
+        <div id="inventoryChanges" class="mb-3 text-break" role="status" hidden></div>
+        <p class="small">La <strong>cobertura</strong> indica qué porcentaje de los archivos que debe revisar cada proceso ya está al día.</p>
+        <div class="inventory-coverage" id="inventoryCoverage"></div>
+    </section>
+
+    <section id="inventory-jobs" role="tabpanel" aria-labelledby="inventoryTab-jobs" hidden>
+        <p id="inventoryJobsStatus" class="small mb-2" role="status"></p>
+        <div id="inventoryCurrentJobs"></div>
+        <details id="inventoryHistory" class="inventory-panel mt-3">
+            <summary>Historial <span id="inventoryHistoryCount"></span></summary>
+            <div id="inventoryHistoryJobs" class="mt-2"></div>
+        </details>
+    </section>
+
+    <section id="inventory-settings" role="tabpanel" aria-labelledby="inventoryTab-settings" hidden>
+        <div class="inventory-settings">
+            <section class="inventory-panel">
+                <h2 class="h5">Archivos y carpetas</h2>
+                <label class="form-check">
+                    <input type="checkbox" class="form-check-input" id="inventorySubfolders">
+                    <span class="form-check-label">Incluir subcarpetas</span>
+                </label>
+                <label for="inventoryShaMode" class="form-label mt-2">Inicio de SHA-256 al completar el inventario</label>
+                <select id="inventoryShaMode" class="form-select">
+                    <option value="manual">Manual</option><option value="automatic">Automático</option>
+                </select>
+                <div class="d-flex flex-wrap gap-2 mt-3">
+                    <button class="btn btn-sm btn-outline-secondary" type="button" id="inventorySaveDiscovery">Guardar subcarpetas</button>
+                    <button class="btn btn-sm btn-outline-primary" type="button" id="inventoryUpdateDiscovery">Actualizar inventario</button>
+                </div>
+                <div class="small mt-3">Recuperación al arrancar: <strong>Preguntar al iniciar</strong>.</div>
+            </section>
+            <section class="inventory-panel">
+                <h2 class="h5">Registrar ubicación</h2>
+                <form id="inventoryRegister">
+                    <label class="form-label" for="inventoryPath">Ruta de la carpeta</label>
+                    <div class="input-group">
+                        <input class="form-control" id="inventoryPath" required autocomplete="off">
+                        <button class="btn btn-outline-secondary" type="button" id="inventoryBrowse">Examinar</button>
+                    </div>
+                    <label class="form-label mt-2" for="inventoryLabel">Etiqueta</label>
+                    <input class="form-control" id="inventoryLabel" maxlength="150">
+                    <label class="form-check mt-2">
+                        <input type="checkbox" class="form-check-input" id="inventoryNewSubfolders" checked>
+                        <span class="form-check-label">Incluir subcarpetas</span>
+                    </label>
+                    <button class="btn btn-sm btn-primary mt-3" type="submit">Registrar carpeta</button>
+                </form>
+            </section>
+            <details class="inventory-panel">
+                <summary>Verificación y recálculos forzados</summary>
+                <div class="d-flex flex-wrap gap-2 mt-3">
+                    <button class="btn btn-sm btn-outline-warning" id="inventoryVerify" type="button">Verificación completa</button>
+                    <button class="btn btn-sm btn-outline-warning" data-force="inventory" type="button">Recalcular SHA-256</button>
+                    <button class="btn btn-sm btn-outline-warning" data-force="metadata" type="button">Volver a extraer metadatos</button>
+                    {% if visual_enabled %}<button class="btn btn-sm btn-outline-warning" data-force="visual" type="button">Recalcular análisis visual</button>{% endif %}
+                </div>
+            </details>
+        </div>
+    </section>
+
+    <dialog id="inventoryScopeTree" aria-labelledby="inventoryScopeTreeTitle">
+        <h2 class="h5" id="inventoryScopeTreeTitle">Seleccionar carpeta</h2>
+        <div id="inventoryScopeBranches"></div>
+        <form method="dialog" class="mt-3"><button class="btn btn-sm btn-outline-secondary">Cerrar</button></form>
+    </dialog>
+    <dialog id="inventoryBrowser" aria-labelledby="inventoryBrowserTitle">
+        <h2 class="h5" id="inventoryBrowserTitle">Examinar carpetas</h2>
+        <p id="inventoryBrowserPath" class="small text-break" role="status"></p>
+        <div id="inventoryBrowserItems"></div>
+        <div class="d-flex flex-wrap gap-2 mt-3">
+            <button type="button" class="btn btn-sm btn-outline-secondary" id="inventoryBrowserDrives">Unidades</button>
+            <button type="button" class="btn btn-sm btn-outline-secondary" id="inventoryBrowserUp">Subir un nivel</button>
+            <button type="button" class="btn btn-sm btn-primary" id="inventoryBrowserUse">Usar esta carpeta</button>
+            <form method="dialog"><button class="btn btn-sm btn-outline-secondary">Cerrar</button></form>
+        </div>
+    </dialog>
+    <dialog id="inventoryJobDetail" aria-labelledby="inventoryJobDetailTitle">
+        <h2 class="h5" id="inventoryJobDetailTitle">Detalle del trabajo</h2>
+        <div id="inventoryJobDetailBody" aria-live="polite"></div>
+        <form method="dialog" class="mt-3"><button class="btn btn-sm btn-outline-secondary">Cerrar</button></form>
+    </dialog>
+</div>
+{% endblock %}
+{% block scripts %}
+<script src="{{ url_for('static', filename='js/multimedia_inventory.js') }}" defer></script>
+{% endblock %}

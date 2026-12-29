@@ -25,6 +25,8 @@ class FileType(db.Model):
 
 def init_existing_tables(app):
     """Sincroniza los modelos con las tablas existentes en la base de datos"""
+    from app.models.multimedia import METADATA_TABLES
+
     with app.app_context():
         # Obtener el inspector de SQLAlchemy
         inspector = inspect(db.engine)
@@ -34,7 +36,23 @@ def init_existing_tables(app):
         
         # Buscar tablas dinámicas (excluyendo las tablas del sistema)
         for table_name in existing_tables:
-            if table_name not in ['file_types', 'dynamic_table', 'table_field']:
+            if table_name not in METADATA_TABLES and table_name not in [
+                'file_types',
+                'dynamic_table',
+                'table_field',
+                'multimedia_file',
+                'multimedia_index_job',
+                'multimedia_visual_job',
+                'multimedia_operation_lock',
+                'multimedia_root',
+                'multimedia_folder',
+                'multimedia_discovery_job',
+                'racing_rider',
+                'racing_event',
+                'racing_entry',
+                'racing_rider_photo',
+                'racing_finding',
+            ]:
                 # Verificar si ya existe en dynamic_table
                 if not DynamicTable.query.filter_by(name=table_name).first():
                     # Crear entrada en dynamic_table
@@ -118,11 +136,59 @@ def ensure_photos_scan_table(app):
             statements.append('ALTER TABLE photos_scan ADD COLUMN month_text VARCHAR(50)')
         if 'total_size' not in column_names:
             statements.append('ALTER TABLE photos_scan ADD COLUMN total_size BIGINT DEFAULT 0')
+        if 'photos_scan_summary' not in column_names:
+            statements.append(
+                'ALTER TABLE photos_scan ADD COLUMN photos_scan_summary '
+                'INTEGER REFERENCES photos_scan_summary(id)'
+            )
 
-        if statements:
-            with db.engine.begin() as connection:
-                for stmt in statements:
-                    connection.execute(text(stmt))
+        with db.engine.begin() as connection:
+            for stmt in statements:
+                connection.execute(text(stmt))
+            connection.execute(text(
+                'CREATE INDEX IF NOT EXISTS ix_photos_scan_photos_scan_summary '
+                'ON photos_scan (photos_scan_summary)'
+            ))
+
+            unlinked_scans = connection.execute(text(
+                'SELECT id, path, last_scan FROM photos_scan '
+                'WHERE photos_scan_summary IS NULL'
+            )).fetchall()
+            summaries_by_date = {}
+            for summary_id, summary_path, scan_date in connection.execute(text(
+                'SELECT id, path, scan_date FROM photos_scan_summary '
+                'WHERE scan_date IS NOT NULL'
+            )).fetchall():
+                if not summary_path:
+                    continue
+                normalized_root = summary_path.replace('/', '\\').rstrip('\\').casefold()
+                summaries_by_date.setdefault(str(scan_date), []).append(
+                    (summary_id, normalized_root)
+                )
+
+            links = []
+            for scan_id, scan_path, last_scan in unlinked_scans:
+                if not scan_path or not last_scan:
+                    continue
+                normalized_scan_path = scan_path.replace('/', '\\').rstrip('\\').casefold()
+                candidates = [
+                    (len(root_path), summary_id)
+                    for summary_id, root_path in summaries_by_date.get(str(last_scan), [])
+                    if normalized_scan_path == root_path
+                    or normalized_scan_path.startswith(root_path + '\\')
+                ]
+                if candidates:
+                    links.append({
+                        'scan_id': scan_id,
+                        'summary_id': max(candidates)[1]
+                    })
+
+            if links:
+                connection.execute(text(
+                    'UPDATE photos_scan '
+                    'SET photos_scan_summary = :summary_id '
+                    'WHERE id = :scan_id AND photos_scan_summary IS NULL'
+                ), links)
 
 
 def ensure_photos_scan_summary_table(app):
@@ -238,6 +304,11 @@ class PhotoScan(db.Model):
     month_number = db.Column(db.Integer)
     month_text = db.Column(db.String(50))
     total_size = db.Column(db.BigInteger, nullable=False, default=0)
+    photos_scan_summary = db.Column(
+        db.Integer,
+        db.ForeignKey('photos_scan_summary.id'),
+        index=True
+    )
 
     def __repr__(self):
         return f'<PhotoScan {self.path} ({self.last_scan:%Y-%m-%d %H:%M:%S})>'
@@ -261,7 +332,7 @@ class PhotoScanSummary(db.Model):
     created_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow)
     
     # Columnas adicionales agregadas por migración
-    directory = db.Column(db.String(500))
+    directory = db.Column(db.String(500), nullable=False)
     scan_date = db.Column(db.DateTime, default=datetime.utcnow)
     total_files = db.Column(db.Integer, default=0)
     processed_files = db.Column(db.Integer, default=0)

@@ -1,0 +1,53 @@
+<dialog id="dorsal-panel" aria-labelledby="dorsal-title" style="width:min(94vw,640px);max-height:90vh;overflow:auto;background:var(--app-surface);color:var(--app-text);border:1px solid var(--app-border);border-radius:14px">
+  <div class="d-flex justify-content-between align-items-center gap-2">
+    <h2 class="h4" id="dorsal-title">Análisis exhaustivo del dorsal</h2>
+    <button class="btn btn-outline-secondary" type="button" id="close-dorsal">Cerrar</button>
+  </div>
+  <div id="dorsal-output" role="status" class="text-break"></div>
+  <p class="small mt-3">Los niveles de confianza son orientativos. Comprueba la lectura con el original antes de asignar un piloto. Esta consulta no cambia la identificación.</p>
+</dialog>
+<script>
+(()=>{
+ const modal=document.getElementById('dorsal-panel');
+ const output=document.getElementById('dorsal-output');
+ const line=(parent,text,style='')=>{
+   const el=document.createElement('div');el.className=style;el.textContent=text;parent.append(el);return el;
+ };
+ let version=0;
+ document.getElementById('close-dorsal').onclick=()=>modal.close();
+ document.querySelectorAll('[data-dorsal]').forEach(button=>button.onclick=async()=>{
+   const current=++version;
+   output.textContent='Leyendo la fotografía original y contrastando las cifras…';
+   modal.showModal();
+   button.disabled=true;
+   try{
+     const res=await fetch(button.dataset.dorsal,{method:'POST',body:new URLSearchParams({token:{{token|tojson}}})});
+     if(current!==version)return;
+     const data=await res.json();
+     output.replaceChildren();
+     if(!res.ok){line(output,data.error);return;}
+     line(output,data.filename,'small mb-2');
+     const found=data.detector_numbers.map(n=>'#'+n).join(' · ');
+     line(output,'Detector local de dorsales · '+(found || 'Sin doble lectura fiable'),'small mb-2');
+     if(data.crew)line(output,'En resistencia el número identifica al coche y a su tripulación.');
+     if(!data.classified)line(output,'Sin clasificación compatible para esta fecha.','small');
+     line(output,data.usable.length?'Lectura · '+data.usable.map(n=>'#'+n).join(' / '):'Sin lectura concluyente','mt-2 fw-bold');
+     for(const [number,name,category,clue] of data.proposed)
+        line(output,'Propuesta · #'+number+' '+name+' · '+category+' · '+clue,'fw-bold my-2');
+     if(data.reference)line(output,'Similitud visual · '+data.reference,'small');
+
+     for(const c of data.candidates){
+       const box=line(output,'','border rounded p-3 mt-2');
+       line(box,'#'+c.number+' · '+(!c.valid?'Fuera de la clasificación':c.usable?'Confianza '+c.level.toLowerCase():'Indicio insuficiente'),'fw-bold');
+       if(c.crop){
+         const img=new Image();img.src=c.crop;img.alt='Zona del posible dorsal '+c.number;
+         img.className='my-2 rounded w-100';img.style='max-height:230px;object-fit:contain';box.append(img);
+       }
+       line(box,c.support.join(' · '),'small');
+       for(const label of c.labels)line(box,label,'mt-1');
+     }
+   }catch{if(current===version)output.textContent='No se pudo completar el análisis. Actualiza la página e inténtalo de nuevo.';}
+   finally{button.disabled=false;}
+ });
+})();
+</script>

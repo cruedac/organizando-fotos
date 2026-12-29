@@ -1,0 +1,118 @@
+{% extends "base.html" %}
+
+{% block title %}Operar {{ table_name }} - Mantenimiento{% endblock %}
+
+{% block content %}
+<div class="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-3">
+    <div>
+        <h1 class="h3 mb-1">Mantenimiento de {{ table_name }}</h1>
+        <p class="text-muted mb-0">{{ total }} registros · Página {{ page }}</p>
+    </div>
+    <div class="d-flex gap-2">
+        {% if can_reset_multimedia_inventory %}
+        <a class="btn btn-outline-danger"
+           href="#reset-multimedia-inventory">
+            Reiniciar datos del inventario
+        </a>
+        {% endif %}
+        {% if can_mutate %}
+        <a class="btn btn-success" href="{{ url_for('maintenance.add_table_record', table_name=table_name) }}">
+            <i class="bi bi-plus-lg"></i> Añadir registro
+        </a>
+        {% endif %}
+        <a class="btn btn-outline-secondary" href="{{ url_for('maintenance.index') }}">Volver a mantenimiento</a>
+    </div>
+</div>
+
+{% if can_reset_multimedia_inventory %}
+<div class="alert alert-warning">
+    Esta operación elimina los resultados y trabajos del inventario multimedia sin tocar los originales.
+    Se bloquea mientras existan trabajos activos o decisiones de revisión de duplicados.
+</div>
+<div class="card border-danger mb-3" id="reset-multimedia-inventory">
+    <div class="card-body">
+        <h2 class="h5 text-danger">Reiniciar todos los datos del inventario</h2>
+        <p>Para confirmar, escribe <strong>REINICIAR INVENTARIO</strong>.</p>
+        <form method="post" action="{{ url_for('maintenance.reset_multimedia_inventory') }}">
+            <div class="input-group">
+                <input class="form-control" type="text" name="confirmation"
+                       autocomplete="off" required
+                       aria-label="Confirmación de reinicio">
+                <button class="btn btn-danger" type="submit">
+                    Vaciar datos del inventario
+                </button>
+            </div>
+        </form>
+    </div>
+</div>
+{% endif %}
+
+{% if read_only_reason %}
+<div class="alert alert-info">{{ read_only_reason }} Los registros se pueden consultar, pero no editar ni eliminar desde aquí.</div>
+{% endif %}
+
+{% with messages = get_flashed_messages(with_categories=true) %}
+    {% if messages %}
+        {% for category, message in messages %}
+        <div class="alert alert-{{ 'danger' if category == 'error' else category }}">{{ message }}</div>
+        {% endfor %}
+    {% endif %}
+{% endwith %}
+
+<div class="card">
+    <div class="card-body">
+        {% if rows %}
+        <div class="table-responsive">
+            <table class="table table-striped table-sm align-middle">
+                <thead>
+                    <tr>
+                        {% for column in columns %}
+                        <th>{{ column.name }}</th>
+                        {% endfor %}
+                        {% if can_mutate %}<th>Acciones</th>{% endif %}
+                    </tr>
+                </thead>
+                <tbody>
+                    {% for row in rows %}
+                    <tr>
+                        {% for column in columns %}
+                        {% set value = row[column.name] %}
+                        <td>
+                            {% if value is none %}
+                                <span class="text-muted">NULL</span>
+                            {% elif value is string and value|length > 160 %}
+                                {{ value[:160] }}…
+                            {% elif value is not string and value.hex is defined %}
+                                [contenido binario]
+                            {% else %}
+                                {{ value }}
+                            {% endif %}
+                        </td>
+                        {% endfor %}
+                        {% if can_mutate %}
+                        <td>
+                            <div class="btn-group btn-group-sm">
+                                <a class="btn btn-outline-primary"
+                                   href="{{ url_for('maintenance.edit_table_record', table_name=table_name, record_id=row[primary_key_name]) }}">
+                                    Editar
+                                </a>
+                                <form method="post"
+                                      action="{{ url_for('maintenance.delete_table_record', table_name=table_name, record_id=row[primary_key_name]) }}"
+                                      onsubmit="return confirm('¿Eliminar este registro?');">
+                                    <button class="btn btn-outline-danger" type="submit">Eliminar</button>
+                                </form>
+                            </div>
+                        </td>
+                        {% endif %}
+                    </tr>
+                    {% endfor %}
+                </tbody>
+            </table>
+        </div>
+        {% else %}
+        <p class="text-muted mb-0">No hay registros en esta tabla.</p>
+        {% endif %}
+        {% include '_record_pagination.html' %}
+    </div>
+</div>
+{% endblock %}

@@ -39,6 +39,7 @@
 
         <div class="card">
             <div class="card-body">
+                {% include '_record_pagination.html' %}
                 {% if rows %}
                 <div class="table-responsive">
                     <table class="table table-striped">
@@ -95,6 +96,7 @@
                     Aún no hay registros en esta tabla. Utiliza el botón "Añadir Registro" para comenzar.
                 </div>
                 {% endif %}
+                {% include '_record_pagination.html' %}
             </div>
         </div>
     </div>

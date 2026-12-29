@@ -26,6 +26,19 @@ share/python-wheels/
 *.egg
 MANIFEST
 
+#Bases de datos
+/data/*.db
+/data/*.db-journal
+/data/*.db-wal
+/data/*.db-shm
+/data/import_reports/*.json
+/data/*.bk
+/data/multimedia.kk
+/data/backup/
+/data/thumbnails/
+/imports/Cintas.csv
+/imports/Cintas.sql
+
 # Entornos virtuales
 .venv/
 .venv_linux/
@@ -64,6 +77,10 @@ cover/
 
 # Django stuff:
 *.log
+/logs/multimedia-workers/
+/app/services/logs/multimedia-workers/
+/benchmark-3D.6.1-fuentes.zip
+/comparison.json
 local_settings.py
 db.sqlite3
 db.sqlite3-journal
@@ -218,3 +235,13 @@ cython_debug/
 marimo/_static/
 marimo/_lsp/
 __marimo__/
+
+data/dot_carreras.sqlite*
+data/dot_carreras.lock
+
+/data/racing_training/
+
+# Estado local y resultados de pruebas de Racing
+/data/*.lock
+/data/comparativa_*.csv
+/data/cobertura_barcelona_categorias_f1.csv

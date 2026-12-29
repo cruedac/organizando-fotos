@@ -1,0 +1,32 @@
+<script>
+let omissionVersion=0, savingOmissions=0;
+document.addEventListener('change',async event=>{
+  const box=event.target;
+  if(!box.matches('[data-omit]'))return;
+  const notice=document.getElementById('omit-notice');
+  const flag=box.checked;
+  box.disabled=true;
+  savingOmissions++;
+  omissionVersion++;
+  notice.textContent='Guardando…';
+  try {
+    const response=await fetch({{url_for('.folder_omission')|tojson}},{
+      method:'POST',body:new URLSearchParams({token:{{token|tojson}},folder:box.dataset.omit,automatic:box.dataset.automatic||"0",omit:flag?'1':'0'})
+    });
+    if(!response.ok || (await response.json()).omitted!==flag)throw Error();
+    notice.textContent=flag?'Carpeta omitida.':'Carpeta habilitada para el siguiente lote.';
+    if(box.closest('#automatic-plan')){
+      await loadAutomaticPlan();
+    }else if(box.closest('tr')){
+      box.closest('tr').querySelector('[data-skipped]').hidden=!flag;
+      if(typeof refreshReport==='function')refreshReport(true);
+    }else if(!flag){
+      box.closest('label').remove();
+      document.getElementById('omit-empty').hidden=!!document.querySelector('[data-omit]');
+    }
+  } catch {
+    box.checked=!flag;
+    notice.textContent='No se pudo verificar el cambio. Recarga la página para comprobarlo.';
+  } finally {box.disabled=false;savingOmissions--;}
+});
+</script>

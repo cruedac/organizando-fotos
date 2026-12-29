@@ -25,17 +25,37 @@
 {% endblock %}
 
 {% block content %}
-<div class="container mt-4">
+<div class="container mt-4" data-scan-actions data-changes="{{ url_for('photos.multimedia_explorer.folder_changes', folder_id=0) }}">
     <div class="d-flex justify-content-between align-items-center mb-4">
         <h1>Análisis de Archivos Multimedia</h1>
     </div>
 
+    <div class="mb-4">
+        <span class="form-label d-block">Modo de visualización</span>
+        <div class="btn-group" role="group" aria-label="Modo de visualización de resúmenes">
+            <button type="button" class="btn btn-outline-primary" id="modeList" aria-pressed="false">
+                Modo lista
+            </button>
+            <button type="button" class="btn btn-outline-primary active" id="modeExpanded" aria-pressed="true">
+                Modo ampliado
+            </button>
+            <button type="button" class="btn btn-outline-primary" id="modeAdvanced" aria-pressed="false">
+                Modo avanzado
+            </button>
+        </div>
+    </div>
+
+    <div role="status" id="scanFeedback" class="small mb-2"></div>
+    <p class="small" data-scan-inventory="{{ url_for('photos.multimedia_explorer.scan_inventory') }}">
+        El inventario actual incluye las subcarpetas registradas. Las cifras muestran resultados vigentes sobre archivos aplicables.
+        EXIF incluye archivos revisados sin metadatos. El análisis visual cuenta imágenes con SHA-256 vigente.
+    </p>
     <div class="row" id="summariesContainer">
         {% for summary in summaries %}
         <div class="col-md-6 mb-4">
             <div class="card scan-card" data-id="{{ summary.id }}">
                 <div class="card-header d-flex justify-content-between align-items-center">
-                    <span class="status-badge status-{{ summary.status or 'unknown' }}">{{ (summary.status or 'Desconocido')|title }}</span>
+                    <span class="status-badge status-{{ summary.status or 'unknown' }} text-dark">{{ {'completed': 'Escaneo completado', 'failed': 'Escaneo fallido', 'pending': 'Escaneo pendiente', 'in_progress': 'Escaneo en curso'}.get(summary.status, 'Estado desconocido') }}</span>
                     <small>
                         {% if summary.scan_date %}
                             {{ summary.scan_date.strftime('%Y-%m-%d %H:%M') }}
@@ -45,7 +65,12 @@
                     </small>
                 </div>
                 <div class="card-body">
-                    <h5 class="card-title">{{ summary.directory or 'Sin directorio' }}</h5>
+                    <h5 class="card-title text-break">{{ summary.path or summary.directory or 'Sin directorio' }}</h5>
+                    <div class="mb-3 small border rounded p-2">
+                        <strong>Inventario actual</strong>
+                        <div data-scan-id="{{ summary.id }}">Consultando inventario…</div>
+                    </div>
+                    <small>Progreso del escaneo guardado</small>
                     <div class="progress mb-3">
                         {% set total = summary.total_files or 0 %}
                         {% set processed = summary.processed_files or 0 %}
@@ -117,16 +142,68 @@
                     </div>
                 </div>
                 <div class="card-footer">
+                    <a class="btn btn-sm btn-outline-primary" href="{{ url_for('photos.duplicate_review_page', reference='summary-' ~ summary.id) }}">Buscar duplicados</a>
+                    <a href="{{ url_for('photos.scan_summary_detail', id=summary.id) }}" class="btn btn-sm btn-outline-info">
+                        <i class="bi bi-info-circle"></i> Detalle
+                    </a>
                     <a href="{{ url_for('photos.edit_scan_summary', id=summary.id) }}" class="btn btn-sm btn-outline-primary">
                         <i class="bi bi-edit"></i> Editar
                     </a>
-                    <button class="btn btn-sm btn-outline-danger delete-btn" data-id="{{ summary.id }}">
+                    <button class="btn btn-sm btn-outline-danger delete-btn" data-path="{{ summary.path }}" data-url="{{ url_for('photos.delete_scan_summary', id=summary.id) }}" data-id="{{ summary.id }}">
                         <i class="bi bi-trash"></i> Eliminar
                     </button>
                 </div>
             </div>
         </div>
         {% endfor %}
+    </div>
+
+    <div class="table-responsive" id="listSummaries" style="display: none;">
+        <table class="table table-sm table-striped align-middle">
+            <thead>
+                <tr>
+                    <th scope="col">Ruta</th>
+                    <th scope="col">Número de imágenes</th>
+                    <th scope="col">Tamaño</th>
+                    <th scope="col">Fecha de escaneo</th>
+                    <th scope="col">Consultas</th>
+                    <th scope="col" class="summary-actions-column d-none">Acciones</th>
+                </tr>
+            </thead>
+            <tbody>
+                {% for summary in summaries %}
+                <tr>
+                    <td class="text-break">{{ summary.path or summary.directory or 'Sin directorio' }}
+                        <div class="small mt-1" data-scan-id="{{ summary.id }}">Consultando inventario…</div>
+                    </td>
+                    <td>{{ summary.num_images or 0 }}</td>
+                    <td>{{ summary.total_size_formatted }}</td>
+                    <td>
+                        {% if summary.scan_date %}
+                            {{ summary.scan_date.strftime('%Y-%m-%d %H:%M') }}
+                        {% else %}
+                            Sin fecha
+                        {% endif %}
+                    </td>
+                    <td>
+                        <a href="{{ url_for('photos.scan_summary_detail', id=summary.id) }}" class="btn btn-sm btn-outline-info">
+                            Detalle
+                        </a>
+                        <a class="btn btn-sm btn-outline-primary" href="{{ url_for('photos.duplicate_review_page', reference='summary-' ~ summary.id) }}">Buscar duplicados</a>
+                    </td>
+                    <td class="summary-actions-column text-nowrap d-none">
+                        <button type="button" class="btn btn-sm btn-outline-secondary me-1 mb-1" data-refresh>Actualizar</button>
+                        <button type="button" class="btn btn-sm btn-outline-secondary me-1 mb-1 delete-btn" data-path="{{ summary.path }}" data-url="{{ url_for('photos.delete_scan_summary', id=summary.id) }}">Eliminar</button>
+                        <button type="button" class="btn btn-sm btn-outline-secondary me-1 mb-1" data-compare>Comparar</button>
+                    </td>
+                </tr>
+                {% else %}
+                <tr>
+                    <td colspan="5" class="text-muted">No hay resúmenes guardados.</td>
+                </tr>
+                {% endfor %}
+            </tbody>
+        </table>
     </div>
 </div>
 
@@ -184,30 +261,35 @@
 {% endblock %}
 
 {% block scripts %}
+<script defer src="{{ url_for('static', filename='js/scan_inventory.js', v='20261229') }}"></script>
+<script defer src="{{ url_for('static', filename='js/scan_summary_actions.js') }}"></script>
 <script>
 document.addEventListener('DOMContentLoaded', function() {
-    // Eliminar escaneo
-    document.querySelectorAll('.delete-btn').forEach(btn => {
-        btn.addEventListener('click', async function() {
-            if (confirm('¿Está seguro de que desea eliminar este resumen?')) {
-                const id = this.dataset.id;
-                try {
-                    const response = await fetch(`/photos/api/scan-summary/${id}`, {
-                        method: 'DELETE'
-                    });
-                    
-                    if (response.ok) {
-                        location.reload();
-                    } else {
-                        const error = await response.json();
-                        alert('Error: ' + error.message);
-                    }
-                } catch (error) {
-                    alert('Error al eliminar: ' + error);
-                }
-            }
+    const modeButtons = {
+        list: document.getElementById('modeList'),
+        expanded: document.getElementById('modeExpanded'),
+        advanced: document.getElementById('modeAdvanced')
+    };
+    const expandedSummaries = document.getElementById('summariesContainer');
+    const listSummaries = document.getElementById('listSummaries');
+    const actionColumns = document.querySelectorAll('.summary-actions-column');
+
+    Object.entries(modeButtons).forEach(([mode, button]) => {
+        button.addEventListener('click', function() {
+            Object.entries(modeButtons).forEach(([buttonMode, modeButton]) => {
+                const isSelected = buttonMode === mode;
+                modeButton.classList.toggle('active', isSelected);
+                modeButton.setAttribute('aria-pressed', String(isSelected));
+            });
+
+            expandedSummaries.style.display = mode === 'expanded' ? '' : 'none';
+            listSummaries.style.display = mode === 'expanded' ? 'none' : 'block';
+            actionColumns.forEach(column => {
+                column.classList.toggle('d-none', mode !== 'advanced');
+            });
         });
     });
+
 });
 </script>
 {% endblock %}

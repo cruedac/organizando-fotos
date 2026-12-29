@@ -1,0 +1,45 @@
+{% extends "base.html" %}
+{% block title %}Conflictos de fechas{% endblock %}
+{% block content %}
+<a href="{{ url_for('.catalog') }}">← Catálogo de competición</a>
+<div class="alert alert-warning mt-3">
+  <h1 class="h4">Conflictos de fechas · {{ total }} fotos</h1>
+  Se compara el año de la carpeta de temporada con la fecha de los metadatos de Carreras. El Dot ha marcado {{ flagged }} de estas fotos.
+  Revisa la carpeta y el reloj de la cámara. En imágenes editadas o digitalizadas la fecha puede ser posterior a la toma.
+  No se mueve ningún archivo.
+</div>
+<form class="d-flex flex-wrap gap-3 align-items-end mb-3">
+  <label class="flex-grow-1" style="min-width:0">Carpeta
+    <select name="folder" class="form-select"><option value="">Todas las carpetas</option>
+    {% for folder, n in folders %}<option value="{{folder}}" {{'selected' if selected==folder}}>{{folder}} ({{n}})</option>{% endfor %}
+    </select>
+  </label>
+  <label class="mb-2"><input type="checkbox" name="dot" value="1" {{'checked' if only_dot}}> Solo alertas del Dot</label>
+  <button class="btn btn-primary">Filtrar</button>
+  <a class="btn btn-outline-secondary" href="{{url_for('.date_conflicts', refresh=1)}}">Actualizar</a>
+</form>
+<p>{{count}} fotos · Página {{page}} de {{pages}}</p>
+<div class="row g-3">
+{% for r in rows %}
+<div class="col-md-6 col-xl-4">
+  <article class="card h-100 shadow-sm text-break">
+    <a class="position-relative bg-dark" target="_blank" rel="noopener" href="{{url_for('.date_original',ident=r.id)}}">
+      <img class="w-100" loading="lazy" style="height:210px;object-fit:contain" src="{{url_for('photos.get_duplicate_thumbnail',file_id=r.id,digest=r.digest)}}" alt="{{r.filename}}">
+      <span class="badge bg-dark position-absolute bottom-0 end-0 m-2">Ampliar ↗</span>
+    </a>
+    <div class="card-body">
+      <h2 class="h6">{{r.filename}} {% if r.dot %}<span class="badge bg-warning text-dark">Alerta del Dot</span>{% endif %}</h2>
+      <div class="mb-2"><strong>Temporada {{r.season}}</strong> · <span class="badge bg-warning text-dark">{% if r.date %}{{r.date[8:10]}}/{{r.date[5:7]}}/{{r.date[:4]}} {{r.date[11:]}}{% else %}Sin fecha indexada{% endif %}</span></div>
+      <div class="small">{{r.source or 'Registro del Dot'}}</div>
+      <p class="mt-2 mb-0">{{r.folder}}</p>
+    </div>
+  </article>
+</div>
+{% else %}<p>No hay alertas para esta selección.</p>{% endfor %}
+</div>
+<nav class="d-flex gap-3 my-4">
+{% for p,label in [(page-1,'← Anterior'),(page+1,'Siguiente →')] %}
+{% if 1<=p<=pages %}<a href="{{url_for('.date_conflicts',page=p,folder=selected,dot=1 if only_dot else 0)}}">{{label}}</a>{% endif %}
+{% endfor %}
+</nav>
+{% endblock %}

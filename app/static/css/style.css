@@ -15,3 +15,289 @@
     from { opacity: 0; }
     to { opacity: 1; }
 }
+
+:root {
+    --app-primary: #1e5eff;
+    --app-primary-hover: #1648c4;
+    --app-background: #0d1b2a;
+    --app-surface: #1b263b;
+    --app-text: #e0e1dd;
+    --app-link: #a7c0ff;
+    --app-link-hover: #d4e0ff;
+    --app-muted: #b4c0d0;
+    --app-border: #44536b;
+    --app-primary-rgb: 30, 94, 255;
+    --bs-primary: var(--app-primary);
+    --bs-primary-rgb: var(--app-primary-rgb);
+    --bs-body-bg: var(--app-background);
+    --bs-body-color: var(--app-text);
+    --bs-link-color: var(--app-link);
+    --bs-link-hover-color: var(--app-link-hover);
+}
+
+body {
+    background-color: var(--app-background);
+    color: var(--app-text);
+}
+
+a {
+    color: var(--app-link);
+}
+
+a:hover {
+    color: var(--app-link-hover);
+}
+
+.navbar-dark .navbar-brand,
+.navbar-dark .navbar-nav .nav-link {
+    color: var(--app-text);
+}
+
+.navbar-dark .navbar-nav .nav-link:hover,
+.navbar-dark .navbar-nav .nav-link:focus {
+    color: var(--app-link-hover);
+}
+
+.card,
+.modal-content,
+.dropdown-menu {
+    color: var(--app-text);
+    background-color: var(--app-surface);
+    border-color: var(--app-border);
+}
+
+.card-header,
+.card-footer,
+.dropdown-divider {
+    border-color: var(--app-border);
+}
+
+.dropdown-item {
+    color: var(--app-text);
+}
+
+.dropdown-item:hover,
+.dropdown-item:focus {
+    color: var(--app-text);
+    background-color: #2a3a57;
+}
+
+.btn-primary,
+.btn-info {
+    color: #fff;
+    background-color: var(--app-primary);
+    border-color: var(--app-primary);
+}
+
+.btn-primary:hover,
+.btn-primary:focus,
+.btn-primary:active,
+.btn-primary.active,
+.show > .btn-primary.dropdown-toggle,
+.btn-info:hover,
+.btn-info:focus,
+.btn-info:active,
+.btn-info.active {
+    color: #fff;
+    background-color: var(--app-primary-hover);
+    border-color: var(--app-primary-hover);
+}
+
+.btn-primary:focus,
+.btn-primary.focus,
+.btn-info:focus,
+.btn-info.focus {
+    box-shadow: 0 0 0 0.25rem rgba(var(--app-primary-rgb), 0.35);
+}
+
+.btn-outline-primary,
+.btn-outline-info {
+    color: var(--app-link);
+    border-color: var(--app-link);
+}
+
+.btn-outline-primary:hover,
+.btn-outline-primary:focus,
+.btn-outline-primary:active,
+.btn-outline-primary.active,
+.show > .btn-outline-primary.dropdown-toggle,
+.btn-outline-info:hover,
+.btn-outline-info:focus,
+.btn-outline-info:active,
+.btn-outline-info.active {
+    color: #fff;
+    background-color: var(--app-primary-hover);
+    border-color: var(--app-primary-hover);
+}
+
+.btn-outline-primary:focus,
+.btn-outline-info:focus {
+    box-shadow: 0 0 0 0.25rem rgba(var(--app-primary-rgb), 0.35);
+}
+
+.btn-outline-secondary {
+    color: var(--app-muted);
+    border-color: var(--app-muted);
+}
+
+.btn-outline-success {
+    color: #58d68d;
+    border-color: #58d68d;
+}
+
+.btn-outline-danger {
+    color: #ff858c;
+    border-color: #ff858c;
+}
+
+.btn-outline-warning {
+    color: #ffd666;
+    border-color: #ffd666;
+}
+
+.btn-outline-secondary:hover,
+.btn-outline-secondary:focus,
+.btn-outline-success:hover,
+.btn-outline-success:focus,
+.btn-outline-danger:hover,
+.btn-outline-danger:focus,
+.btn-outline-warning:hover,
+.btn-outline-warning:focus {
+    color: #fff;
+}
+
+.bg-primary,
+.bg-info {
+    color: #fff !important;
+    background-color: var(--app-primary) !important;
+}
+
+.bg-dark {
+    color: var(--app-text) !important;
+    background-color: var(--app-background) !important;
+}
+
+.bg-light {
+    color: var(--app-text) !important;
+    background-color: var(--app-surface) !important;
+}
+
+.text-primary,
+.text-info {
+    color: var(--app-link) !important;
+}
+
+.text-dark {
+    color: var(--app-text) !important;
+}
+
+.text-muted,
+.text-secondary {
+    color: var(--app-muted) !important;
+}
+
+.text-success {
+    color: #58d68d !important;
+}
+
+.text-danger {
+    color: #ff858c !important;
+}
+
+.text-warning {
+    color: #ffd666 !important;
+}
+
+.badge-info {
+    color: #fff;
+    background-color: var(--app-primary);
+}
+
+.alert-primary,
+.alert-info {
+    color: var(--app-text);
+    background-color: #143459;
+    border-color: #245180;
+}
+
+.form-control,
+.form-select,
+.input-group-text {
+    color: var(--app-text);
+    background-color: var(--app-surface);
+    border-color: var(--app-border);
+}
+
+.form-control::placeholder {
+    color: var(--app-muted);
+    opacity: 1;
+}
+
+.form-control:focus,
+.form-select:focus {
+    color: var(--app-text);
+    background-color: var(--app-surface);
+    border-color: var(--app-link);
+    box-shadow: 0 0 0 0.25rem rgba(var(--app-primary-rgb), 0.35);
+}
+
+.form-select {
+    background-image: url("data:image/svg+xml,%3csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3e%3cpath fill='none' stroke='%23e0e1dd' stroke-linecap='round' stroke-linejoin='round' stroke-width='2' d='m2 5 6 6 6-6'/%3e%3c/svg%3e");
+}
+
+.form-check-input {
+    background-color: var(--app-surface);
+    border-color: var(--app-border);
+}
+
+.form-check-input:checked {
+    background-color: var(--app-primary);
+    border-color: var(--app-primary);
+}
+
+.form-check-input:focus {
+    border-color: var(--app-link);
+    box-shadow: 0 0 0 0.25rem rgba(var(--app-primary-rgb), 0.35);
+}
+
+.table {
+    color: var(--app-text);
+    border-color: var(--app-border);
+    --bs-table-bg: var(--app-surface);
+    --bs-table-striped-bg: #22314b;
+    --bs-table-striped-color: var(--app-text);
+    --bs-table-active-bg: #2a3a57;
+    --bs-table-active-color: var(--app-text);
+    --bs-table-hover-bg: #22314b;
+    --bs-table-hover-color: var(--app-text);
+}
+
+.table-light,
+.table-dark {
+    color: var(--app-text);
+    --bs-table-bg: var(--app-surface);
+    --bs-table-color: var(--app-text);
+    --bs-table-border-color: var(--app-border);
+}
+
+.list-group-item {
+    color: var(--app-text);
+    background-color: var(--app-surface);
+    border-color: var(--app-border);
+}
+
+.list-group-item-action:hover,
+.list-group-item-action:focus {
+    color: var(--app-text);
+    background-color: #22314b;
+}
+
+.list-group-item.active {
+    color: #fff;
+    background-color: var(--app-primary-hover);
+    border-color: var(--app-primary-hover);
+}
+
+.progress {
+    background-color: #2a3a57;
+}

@@ -1,0 +1,116 @@
+{% extends "base.html" %}
+{% block title %}Sin identificar · Catálogo Racing{% endblock %}
+{% block styles %}
+<style>
+.unknown header{background:#132740;color:white;border-left:5px solid #ef603b;border-radius:12px}
+.unknown .card{border-radius:12px;overflow:hidden}
+.unknown .shot img{width:100%;height:218px;object-fit:contain}
+.unknown .pick{cursor:pointer;padding:.8rem;display:flex;align-items:center;gap:.65rem}
+.unknown .pick input{width:1.3rem;height:1.3rem;margin:0}
+.unknown .picked{outline:3px solid #2685db;outline-offset:1px}
+.unknown dialog{width:min(95vw,640px);background:var(--app-surface);color:var(--app-text);border:1px solid var(--app-border);border-radius:12px}
+.unknown dialog::backdrop{background:#081627bf}
+.unknown .toolbar{background:var(--app-surface);border:1px solid var(--app-border);border-radius:12px;top:6px}
+</style>
+{% endblock %}
+{% block content %}
+<div class="unknown pb-4">
+<div class="d-flex flex-wrap gap-3 mb-3">
+<a href="{{url_for('.catalog',season=season)}}">← Catálogo Racing</a>
+<a href="{{url_for('.catalog',tab='confirmed',season=season)}}">Fotografías confirmadas</a>
+<a href="{{url_for('.analysis')}}">Análisis automático</a>
+</div>
+<header class="p-4 mb-3">
+<h1 class="h3">Sin identificar ({{count}})</h1>
+{% if run_id %}<p>Lote #{{run_id}} · Solo se muestran las fotos que siguen pendientes de identificación.</p>{% endif %}
+El Dot no ha identificado al piloto ni ha guardado otros hallazgos. {{queued}} fotos en cola para reanálisis.
+</header>
+{% for kind,msg in get_flashed_messages(with_categories=true) %}<div class="alert alert-{{kind}}" role="status">{{msg}}</div>{% endfor %}
+<form class="d-flex flex-wrap gap-2 align-items-end mb-3">
+<label>Temporada<select class="form-select" name="season"><option value="">Todas</option>
+{% for year in years %}<option {{'selected' if season==year}}>{{year}}</option>{% endfor %}</select></label>
+<label>Campeonato o categoría<select class="form-select" name="category"><option value="">Todos</option>
+<option value="_unknown" {{'selected' if category=='_unknown'}}>Sin categoría reconocida ({{uncategorized}})</option>
+{% for name in categories %}<option {{'selected' if category==name}}>{{name}}</option>{% endfor %}</select></label>
+<label>Lote<select class="form-select" name="run"><option value="">Todos</option>
+{% for batch in batches %}<option value="{{batch[0]}}" {{'selected' if run_id==batch[0]}}>#{{batch[0]}}</option>{% endfor %}</select></label>
+<label style="max-width:100%">Carpeta o subcarpeta<select name="folder" class="form-select" style="width:min(27rem,78vw)">
+<option value="">Todas las rutas</option>
+{% for name in folders %}<option {{'selected' if name==folder}} value="{{name}}">{{name}}</option>{% endfor %}</select></label>
+<label>Alcance<select class="form-select" name="depth"><option value="tree">Incluir subcarpetas</option>
+<option value="exact" {{'selected' if not recursive}}>Solo esta carpeta</option></select></label>
+<label>Calidad<select class="form-select" name="grade">{% for val,label in [('','Todas'),('best','75 o más'),('review','Menos de 75'),('none','Sin nota')] %}
+<option value="{{val}}" {{'selected' if grade==val}}>{{label}}</option>{% endfor %}</select></label>
+<button class="btn btn-primary">Filtrar</button><a class="btn btn-outline-secondary" href="{{url_for('.unidentified')}}">Limpiar</a>
+<a href="{{link(page)}}" class="ms-auto btn btn-outline-primary">Actualizar</a>
+</form>
+<p class="small">Marca una o varias fotos de esta página. El Dot dará prioridad a los reanálisis en el próximo lote. Si está en pausa, reanúdalo en Análisis automático.</p>
+<form method="post" id="review">
+<input type="hidden" name="token" value="{{token}}">
+{% if rows %}
+<div class="toolbar sticky-top p-2 mb-3 shadow-sm d-flex gap-2 flex-wrap align-items-center">
+<label class="px-2"><input type="checkbox" class="form-check-input" id="all"> Toda la página</label>
+<strong id="total" class="me-auto" aria-live="polite">0 seleccionadas</strong>
+<button class="btn btn-success" id="assign" type="button" disabled>Asignar piloto</button>
+<button class="btn btn-outline-primary" name="action" value="retry" disabled>Reanalizar con el Dot</button>
+<button class="btn btn-outline-secondary" name="action" value="no_rider" disabled>Sin piloto</button>
+</div>
+<div class="row g-3">
+{% for r in rows %}{% set f=r.photo %}
+<div class="col-md-6 col-xl-4">
+<article class="card h-100 shadow-sm">
+{% if r.queued %}<strong class="p-3 text-info">En cola para el Dot</strong>{% else %}
+<label class="pick"><input class="form-check-input" name="selected" type="checkbox" value="{{f.sha256}}" data-year="{{r.year or ''}}" data-category="{{r.category}}"> Seleccionar {{f.filename}}</label>
+{% endif %}
+<a class="shot position-relative bg-dark" href="{{url_for('.unidentified_original',digest=f.sha256)}}" target="_blank" rel="noopener">
+<img loading="lazy" src="{{url_for('photos.get_duplicate_thumbnail',file_id=f.id,digest=f.sha256)}}" alt="{{f.filename}}">
+<span class="badge bg-dark position-absolute bottom-0 end-0 m-2">Ampliar ↗</span></a>
+<div class="card-body text-break">
+{% if f %}<button type="button" class="btn btn-sm btn-outline-primary mb-2" data-dorsal="{{url_for('.analyze_dorsal',file_id=f.id,digest=f.sha256)}}">Analizar dorsal</button>{% endif %}
+<strong>{{r.year or 'Sin temporada'}} · {{r.category or 'Sin categoría reconocida'}}</strong>
+{% if r.grade is not none %}<span class="badge bg-secondary">{{r.grade}}/100</span>{% endif %}
+{% if f.id in alerts %}<div><a class="badge bg-warning text-dark" href="{{url_for('.date_conflicts',folder=f.folder_path)}}">Revisar fecha · {{alerts[f.id].date or 'Alerta del Dot'}}</a></div>{% endif %}
+<div class="small mt-2">{{f.path}}</div>
+</div></article></div>
+{% endfor %}
+</div>
+{% include 'photos/_pilot_assignment.html' %}
+{% else %}<p>No hay fotografías sin identificar en esta selección.</p>{% endif %}
+</form>
+<nav class="d-flex justify-content-between my-3">
+{% if page>1 %}<a href="{{link(page-1)}}">← Anterior</a>{% endif %}<span>Página {{page}} de {{pages}}</span>
+{% if page<pages %}<a href="{{link(page+1)}}">Siguiente →</a>{% endif %}
+</nav>
+</div>
+{% endblock %}
+{% block scripts %}
+{% include 'photos/_dorsal.html' %}
+{% if rows %}
+<script>
+(() => {
+ const form=document.getElementById('review');
+ const all=document.getElementById('all'), modal=document.getElementById('pilot');
+ const boxes=Array.from(form.querySelectorAll('[name="selected"]'));
+ const selected=()=>boxes.filter(b=>b.checked);
+ const entry=form.elements.entry, fields=document.getElementById('new');
+ function refresh(){
+   const n=selected().length;
+   all.disabled=!boxes.length;
+   all.checked=n>0 && n===boxes.length;
+   all.indeterminate=n>0 && n<boxes.length;
+   document.getElementById('total').textContent=n+' seleccionadas';
+   boxes.forEach(b=>b.closest('article').classList.toggle('picked',b.checked));
+   form.querySelectorAll('.toolbar button').forEach(b=>b.disabled=!n);
+ }
+ boxes.forEach(b=>b.onchange=refresh);
+ all.onchange=()=>{boxes.forEach(b=>b.checked=all.checked);refresh()};
+ {% include 'photos/_pilot_assignment.js' %}
+ document.getElementById('assign').onclick=openAssignment;
+ form.onsubmit=e=>{
+   if(e.submitter?.value==='no_rider' && !confirm('¿Marcar estas fotos como sin piloto y retirarlas de esta lista?'))e.preventDefault();
+ };
+ window.addEventListener('pageshow',refresh);refresh();
+})();
+</script>
+{% endif %}
+{% endblock %}

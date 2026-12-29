@@ -1,0 +1,101 @@
+{% extends 'base.html' %}
+{% block title %}Organizar fotografías{% endblock %}
+{% block main_class %}container-fluid mt-3 px-4{% endblock %}
+{% block content %}
+{% include 'photos/_racing_nav.html' %}
+<h1 class="h3">Organizar fotografías</h1>
+<a href="{{url_for('photos.explorer_page')}}">Explorador multimedia</a> · <a href="{{url_for('.analysis')}}">Dot y pausas</a> · <a href="{{url_for('.documents')}}">Documentación por categoría</a>
+{% for kind,msg in get_flashed_messages(with_categories=true) %}<p role="alert" class="alert alert-{{kind}}">{{msg}}</p>{% endfor %}
+{% for h in history if h.state in ['moving','undoing'] %}
+<form class="alert alert-warning my-3" method="post" onsubmit="return confirm('¿Restaurar las rutas anteriores a la interrupción?')">
+Movimiento #{{h.id}} interrumpido · {{h.data.src.path}} → {{h.data.dest}}
+<input type="hidden" name="token" value="{{token}}"><input type="hidden" name="id" value="{{h.id}}">
+<button class="btn btn-warning" name="action" value="recover">Recuperar rutas anteriores</button></form>
+{% endfor %}
+<details class="card p-3 my-3"><summary>Historial de movimientos · últimos 20</summary>
+{% for h in history %}
+<details class="border-top py-2 text-break"><summary>#{{h.id}} · {{h.created}} UTC · {{h.data['items']|length}} fotos ·
+{{{'done':'Completado','created':'Carpeta creada','moving':'Interrumpido','undoing':'Deshacer interrumpido','undone':'Deshecho','restored':'Restaurado'}[h.state]}} · {{h.data.dest}}</summary>
+{% for item in h.data['items'] %}<div>{{item.path}} → {{item.new}}</div>{% endfor %}
+{% if h.queued %}<a href="{{url_for('.folder_progress',id=h.queued)}}">Reanálisis #{{h.queued}}</a>{% endif %}
+{% if last==h.id %}<form method="post" onsubmit="return confirm('¿Devolver las fotos a su ubicación anterior? Se conservarán las carpetas y revisiones.')">
+<input type="hidden" name="token" value="{{token}}"><input type="hidden" name="id" value="{{h.id}}">
+<button class="btn btn-outline-warning" name="action" value="undo">Deshacer último movimiento</button></form>{% endif %}
+</details>{% else %}<p>Aún no hay movimientos.</p>{% endfor %}</details>
+{% macro tree(parent) %}
+{% for f in children.get(parent,[]) %}
+<div class="ms-2 my-1 text-break">
+{% if children.get(f.id) %}<details {{'open' if f.id in ancestors}}><summary>{% endif %}
+<a class="{{'fw-bold text-warning' if source.id==f.id}}" href="{{url_for('.organize',folder=f.id)}}">{{f.name or f.path}}</a> <small>({{f.direct_media_file_count}})</small>
+{% if children.get(f.id) %}</summary>{{tree(f.id)}}</details>{% endif %}
+</div>{% endfor %}
+{% endmacro %}
+{% if source %}
+<div class="row g-3">
+<aside class="col-lg-3"><div class="card p-2" style="max-height:76vh;overflow:auto"><strong>Carpetas · archivos multimedia</strong>{{tree(none)}}</div></aside>
+<section class="col-lg-9">
+<h2 class="h6 text-break">{{source.path}} · {{total}} fotos indexadas</h2>
+<form class="d-flex flex-wrap gap-2 mb-3">
+<input type="hidden" name="folder" value="{{source.id}}">
+{% for key,title in [('pilot','Piloto'),('number','Dorsal'),('category','Categoría'),('day','Fecha de captura')] %}
+<label>{{title}}<input type="{{'date' if key=='day' else 'text'}}" name="{{key}}" class="form-control form-control-sm" style="max-width:10rem" value="{{filters[key]}}"></label>{% endfor %}
+{% set states={'confirmed':'Confirmada','pending':'Pendiente','rejected':'Rechazada','finding':'Con hallazgo','unknown':'Sin registros'} %}
+<label>Estado<select name="status" class="form-select form-select-sm"><option value="">Todos</option>{% for k,v in states.items() %}<option value="{{k}}" {{'selected' if filters.status==k}}>{{v}}</option>{% endfor %}</select></label>
+<button class="btn btn-sm btn-primary align-self-end">Filtrar</button><a class="align-self-end" href="{{url_for('.organize',folder=source.id)}}">Limpiar</a>
+</form>
+<form id="transfer" method="post">
+<input type="hidden" name="token" value="{{token}}"><input type="hidden" name="source" value="{{source.id}}">
+<div class="card p-3 mb-3">
+<label>Destino<select name="target" class="form-select" id="target">
+{% for f,label in folders %}<option value="{{f.id}}" {{'selected' if f.id==source.id}} data-category="{{label[1] if label else 'Sin categoría'}}">{{f.path}}</option>{% endfor %}</select></label>
+<div class="d-flex flex-wrap align-items-end my-2 gap-2">
+<label>Subcarpeta nueva (opcional)<input class="form-control" name="child" placeholder="Ej. GP2" maxlength="150"></label>
+<button class="btn btn-outline-primary" name="action" value="create" id="create">Crear subcarpeta</button>
+<label><input type="checkbox" name="retry"> Reanalizar con el Dot después de mover</label></div>
+<p class="small" id="scope"></p>
+<a id="lookup" class="small mb-2" href="{{url_for('.documents')}}">Buscar documentación del destino</a>
+<div class="d-flex flex-wrap gap-3 align-items-center">
+<label><input type="checkbox" id="everything"> Toda esta página</label>
+<button class="btn btn-primary" id="move" name="action" value="move" disabled>Mover seleccionadas</button>
+</div></div>
+<div class="row row-cols-1 row-cols-md-2 row-cols-xl-3 g-3">
+{% for f in files %}
+<article class="col"><div class="card h-100">
+<a href="{{url_for('.organize_original',ident=f.id,digest=f.sha256)}}" target="_blank" rel="noopener" title="Ampliar original">
+<img class="w-100 bg-dark" style="aspect-ratio:3/2;object-fit:contain" loading="lazy" src="{{url_for('photos.get_duplicate_thumbnail',file_id=f.id,digest=f.sha256)}}" alt="{{f.filename}}"></a>
+<label class="p-3 text-break"><input class="form-check-input" type="checkbox" name="selected" value="{{f.id}}:{{f.sha256}}"> {{f.filename}}</label>
+<div class="px-3 pb-2 small">{{f.captured_at or ''}}
+{% for name,num,cat,status in info.get(f.sha256,[]) %}<div>{{'#'~num if num}} {{name}} · {{cat or ''}} · {{states[status]}}</div>{% endfor %}</div>
+</div></article>{% else %}<p>Sin fotos en esta carpeta. Selecciona una subcarpeta o cambia los filtros.</p>{% endfor %}
+</div></form>
+<div class="my-3">{% if page>1 %}<a href="{{url_for('.organize',folder=source.id,page=page-1,**filters)}}">Anterior</a>{% endif %} Página {{page}}
+{% if page*48<total %}<a href="{{url_for('.organize',folder=source.id,page=page+1,**filters)}}">Siguiente</a>{% endif %}</div>
+</section></div>
+<script>
+(()=>{
+const f=document.getElementById('transfer'), boxes=[...f.querySelectorAll('[name=selected]')], all=document.getElementById('everything'), move=document.getElementById('move');
+const child=f.elements.child, dest=f.elements.target, count=()=>boxes.filter(b=>b.checked).length;
+function update(){
+ const n=count(), newName=child.value.trim();
+ all.checked=n>0&&n===boxes.length;all.indeterminate=n>0&&!all.checked;
+ move.disabled=!n;move.textContent=(newName?'Crear subcarpeta y mover':'Mover seleccionadas')+' ('+n+')';
+ document.getElementById('create').disabled=!newName||!!n;
+ const route=dest.selectedOptions[0].text+'/'+newName;
+ const year=route.match(/temporada[ _-]+([0-9]{4})/i)?.[1]||'';
+ const external=/\bgp[ -]?2\b/i.test(route);
+ const lookup=document.getElementById('lookup');
+ lookup.textContent=external?'Buscar clasificaciones GP2 '+year+' en Internet ↗':'Buscar documentación del destino';
+ lookup.target='_blank';lookup.rel='noopener noreferrer';
+ lookup.href=external?'https://www.google.com/search?q='+encodeURIComponent('GP2 Series '+year+' results classification'):{{url_for('.documents')|tojson}};
+ document.getElementById('scope').textContent=external?'GP2 · Sin descarga automática de clasificaciones. Revisa las identificaciones anteriores.':(newName?'La nueva categoría se comprobará al reanalizar.':'Categoría del destino · '+dest.selectedOptions[0].dataset.category+'.')+' Se conservan las identificaciones. Revisa las que correspondan a otra categoría.';
+}
+all.onchange=()=>{boxes.forEach(b=>b.checked=all.checked);update()};
+f.oninput=update;update();
+f.onsubmit=e=>{
+ const path=dest.selectedOptions[0].text+(child.value.trim()?'/'+child.value.trim():'');
+ if(!confirm((count()?'¿Mover '+count()+' originales a ':'¿Crear ')+path+'?'+(count()&&f.elements.retry.checked?' Se solicitará el reanálisis.':'')))e.preventDefault();
+};
+})();
+</script>
+{% else %}<p>No hay carpetas activas en las ubicaciones autorizadas.</p>{% endif %}
+{% endblock %}

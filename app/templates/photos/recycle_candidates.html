@@ -1,0 +1,44 @@
+{% extends 'base.html' %}
+{% block title %}Fotos candidatas a eliminar{% endblock %}
+{% block content %}
+<a href="{{ url_for('photos.hub') }}"><i class="bi bi-arrow-left"></i> Centro de Fotos</a>
+<h1 class="h2 mt-3">Fotos candidatas a eliminar <span class="badge bg-secondary">{{ total }}</span></h1>
+<p>Solo se enviarán a la papelera las fotos seleccionadas en esta página. Se comprobará que la copia marcada para conservar sigue disponible y tiene el mismo SHA-256.</p>
+{% if photos %}
+<div class="d-flex flex-wrap gap-3 align-items-center mb-3">
+    <label><input id="selectPage" class="form-check-input" type="checkbox"> Seleccionar esta página</label>
+    <button id="recycle" type="button" class="btn btn-danger" disabled>
+        <i class="bi bi-trash"></i> Enviar a la papelera (<span id="selectedCount">0</span>)
+    </button>
+    <span id="progressText" role="status"></span>
+</div>
+<div class="row row-cols-1 row-cols-sm-2 row-cols-lg-3 row-cols-xl-4 g-3">
+{% for photo in photos %}
+    <div class="col">
+        <label class="card h-100 p-3">
+            <span class="text-break fw-bold">
+                <input type="checkbox" class="form-check-input me-1 recycle-photo"
+                       data-url="{{ url_for('photos.recycle_photo', file_id=photo.id) }}"
+                       data-path="{{ photo.path }}" data-digest="{{ photo.sha256 }}">
+                {{ photo.filename }}
+            </span>
+            <img class="w-100 my-2" style="object-fit:contain" height="160" loading="lazy"
+                 src="{{ url_for('photos.get_duplicate_thumbnail', file_id=photo.id) }}" alt="Miniatura no disponible">
+            <span class="small text-break">{{ photo.path }}</span>
+            <strong class="small mt-2" role="status"></strong>
+        </label>
+    </div>
+{% endfor %}
+</div>
+<nav class="d-flex justify-content-between align-items-center my-4" aria-label="Páginas de candidatas">
+    <a class="btn btn-outline-secondary {{ 'disabled' if page == 1 }}" href="{{ url_for('photos.recycle_candidates', page=page-1) }}">Anterior</a>
+    <a href="{{ url_for('photos.recycle_candidates', page=page) }}">Actualizar · Página {{ page }} de {{ pages }}</a>
+    <a class="btn btn-outline-secondary {{ 'disabled' if page == pages }}" href="{{ url_for('photos.recycle_candidates', page=page+1) }}">Siguiente</a>
+</nav>
+{% else %}
+<p class="alert alert-info">No hay fotos candidatas. Puedes marcarlas en <a href="{{ url_for('photos.duplicate_review_page') }}">Duplicados exactos</a>.</p>
+{% endif %}
+{% endblock %}
+{% block scripts %}
+{% if photos %}<script src="{{ url_for('static', filename='js/recycle_candidates.js') }}"></script>{% endif %}
+{% endblock %}

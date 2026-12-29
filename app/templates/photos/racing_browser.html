@@ -1,0 +1,60 @@
+{% extends "base.html" %}
+{% block title %}Racing · {{'Estadísticas' if stats else 'Ver fotografías'}}{% endblock %}
+{% block content %}
+{% include 'photos/_racing_nav.html' %}
+<h1 class="h3 mb-3">{{'Estadísticas de Racing' if stats else 'Fotografías confirmadas'}}</h1>
+<form class="card p-3 mb-4">
+<div class="row g-2 align-items-end">
+{% for key,title in fields.items() %}
+<label class="col-sm-6 col-xl-{{2 if key=='season' else 3}}">{{title}}
+<select name="{{key}}" class="form-select"><option value="">Sin filtro</option>
+{% for value,label in options[key] %}<option value="{{value}}" {% if filters[key]==value %}selected{% endif %}>{{label}}</option>{% endfor %}
+</select></label>
+{% endfor %}
+</div>
+<div class="mt-3"><button class="btn btn-primary">Filtrar</button>
+<a class="btn btn-link" href="{{url_for(request.endpoint)}}">Limpiar</a>
+<a class="btn btn-outline-primary float-end" href="{{link('gallery' if stats else 'statistics')}}">{{'Ver fotografías' if stats else 'Estadísticas'}}</a></div>
+</form>
+{% if stats %}
+<div class="row g-3">
+{% for key,title in [('confirmed','Confirmadas'),('pending','Pendientes'),('rejected','Rechazadas')] %}
+<div class="col-sm-4"><div class="card p-3"><span>{{title}}</span><strong class="fs-2">{{counts.get(key,0)}}</strong></div></div>
+{% endfor %}
+</div>
+<p class="small mt-3">Cada estado cuenta fotos únicas. Una foto con varios pilotos puede aparecer en distintos estados o grupos. Los desgloses muestran solo confirmadas.</p>
+<div class="row g-3">
+{% for key,title in fields.items() %}
+<section class="col-lg-6"><div class="card p-3"><h2 class="h5">{{title}} · {{groups[key]|length}}</h2>
+<div style="max-height:21rem;overflow:auto">
+{% for value,label,n in groups[key] %}
+<a class="d-block py-2 text-decoration-none border-bottom" href="{{link('gallery', **{key:value})}}">
+<strong class="float-end ms-2">{{n}}</strong>{{label}}
+<div class="progress mt-1" style="height:5px"><div class="progress-bar" style="width:{{100*n/counts.confirmed}}%"></div></div></a>
+{% else %}Sin datos para esta selección.{% endfor %}
+</div></div></section>
+{% endfor %}
+</div>
+<div class="mt-4"><a href="{{url_for('.coverage')}}">Auditoría de cobertura</a> · <a href="{{url_for('.analysis')}}">Estadísticas de los lotes del Dot</a></div>
+{% else %}
+{% include 'photos/_race_summary.html' %}
+<p>{{counts.confirmed}} fotografías · Página {{page}} de {{pages}}</p>
+<div class="row g-3">
+{% for digest,entries in cards.items() %}
+{% set photo=images.get(digest) %}
+<article class="col-md-6 col-xl-4"><div class="card h-100 overflow-hidden">
+{% if photo %}
+<a target="_blank" rel="noopener" href="{{url_for('.original',digest=digest)}}" title="Abrir original">
+<img class="w-100 bg-dark" style="aspect-ratio:3/2;object-fit:contain" loading="lazy" src="{{url_for('photos.get_duplicate_thumbnail',file_id=photo.id,digest=digest)}}" alt="{{photo.filename}}"></a>
+{% else %}<p class="p-3">Original fuera del inventario</p>{% endif %}
+<div class="card-body">
+{% for r in entries %}<h2 class="h5">#{{r.number}} {{r.name}}</h2>
+<p>{{r.season}} · {{r.category}} · {{r.event}}<br>{{r.team or 'Equipo sin registrar'}}</p>{% endfor %}
+{% if photo %}<small>{{photo.filename}}</small>{% endif %}
+</div></div></article>
+{% else %}<p>No hay fotografías confirmadas con estos filtros.</p>{% endfor %}
+</div>
+<nav class="d-flex gap-3 my-4">{% if page>1 %}<a href="{{link('gallery',page=page-1)}}">← Anterior</a>{% endif %}
+{% if page<pages %}<a href="{{link('gallery',page=page+1)}}">Siguiente →</a>{% endif %}</nav>
+{% endif %}
+{% endblock %}

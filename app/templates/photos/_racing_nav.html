@@ -1,0 +1,5 @@
+<nav class="nav nav-pills gap-2 mb-3" aria-label="Racing">
+{% for endpoint,title in [('catalog','Catalogar'),('statistics','Estadísticas'),('gallery','Ver'),('catalog_status','Estado de catalogación'),('organize','Organizar fotografías')] %}
+<a class="nav-link {{'active' if request.endpoint=='racing.'~endpoint}}" href="{{link(endpoint) if endpoint in ('gallery','statistics') and stats is defined else url_for('racing.'~endpoint)}}">{{title}}</a>
+{% endfor %}
+</nav>
