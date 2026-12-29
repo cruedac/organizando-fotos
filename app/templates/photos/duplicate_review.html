@@ -12,7 +12,7 @@
     <div class="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-3">
         <div>
             <h1 class="h2 mb-1">Duplicados exactos</h1>
-            <p class="text-muted mb-0">Los grupos se forman solo por SHA-256. No se modifica ningún original.</p>
+            <p class="text-muted mb-0">Los grupos se forman solo por SHA-256. Marcar candidatas no elimina archivos.</p>
         </div>
         <a class="btn btn-outline-secondary" href="{{ url_for('photos.inventory_dashboard') }}">Volver al inventario</a>
     </div>
@@ -138,6 +138,21 @@
                 <div id="duplicateOutcome" class="mt-1" role="status"></div>
             </div>
             {% endif %}
+            <button type="button" class="btn btn-outline-danger my-2" id="deleteCopies" disabled>Eliminar candidatas del disco y del inventario</button>
+            <div role="status" id="deleteResult" class="text-break mb-2"></div>
+            <dialog id="deleteDialog" class="bg-body text-body rounded border p-4" style="width:min(95vw,760px)">
+                <h4 id="deleteTitle"></h4>
+                <p class="alert alert-danger" id="deleteWarning"></p>
+                <div id="deleteFolders" class="text-break fw-bold"></div>
+                <button type="button" class="btn btn-outline-primary my-2" id="deleteOpen">Ver carpeta</button>
+                <ul id="deletePaths" class="small text-break overflow-auto my-2" style="max-height:30vh"></ul>
+                <label id="deleteLabel" hidden>Escribe <strong>eliminar</strong> para confirmar
+                    <input class="form-control" id="deleteWord" autocomplete="off" spellcheck="false">
+                </label>
+                <div id="deleteFeedback" class="text-break my-2" role="alert"></div>
+                <button type="button" class="btn btn-secondary" id="deleteCancel" autofocus>Cancelar</button>
+                <button type="button" class="btn btn-danger" id="deleteNext">Continuar</button>
+            </dialog>
             <div id="duplicateReviewError" class="alert alert-danger d-none" role="alert"></div>
             <div id="duplicateGroups" aria-live="polite"></div>
             <div class="d-flex justify-content-between align-items-center mt-3">
@@ -151,5 +166,5 @@
 {% endblock %}
 
 {% block scripts %}
-<script src="{{ url_for('static', filename='js/duplicate_review.js', v='20261218-1') }}"></script>
+<script src="{{ url_for('static', filename='js/duplicate_review.js', v='20261228-2') }}"></script>
 {% endblock %}

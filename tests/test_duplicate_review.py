@@ -104,6 +104,59 @@ class DuplicateReviewTestCase(unittest.TestCase):
             json={'file_id': file_id, 'state': state},
         )
 
+    def _delete_step(self, step, **data):
+        return self.client.post('/photos/api/inventory/duplicate-review/delete',
+                                headers={'Origin': 'http://localhost'}, json=dict(step=step, **data))
+
+    @unittest.skipUnless(os.name == 'nt', 'Windows')
+    def test_delete_verified_duplicate(self):
+        self._recycle_pair()
+        preview = self._delete_step('preview').get_json()
+        self.assertEqual(len(preview['files']), 1)
+        token = preview['token']
+        self.assertEqual(self._delete_step('delete', token=token, word='eliminar').status_code, 400)
+        token = self._delete_step('warn', token=token).get_json()['token']
+        self.assertEqual(self._delete_step('delete', token=token, word='ELIMINAR').status_code, 400)
+        self.assertTrue((self.local_root / 'candidate.jpg').exists())
+        result = self._delete_step('delete', token=token, word='eliminar').get_json()
+        self.assertEqual(result, {'deleted': 1})
+        self.assertFalse((self.local_root / 'candidate.jpg').exists())
+        self.assertEqual((self.local_root / 'keep.jpg').read_bytes(), b'same-content')
+        with self.app.app_context():
+            self.assertEqual(MultimediaFile.query.filter_by(status='indexed').count(), 1)
+
+    def test_delete_multiple_folders_and_filtered_scope(self):
+        self._recycle_pair()
+        other = self._record(self.nas_root, 'other.jpg')
+        self._save_decision(hashlib.sha256(b'same-content').hexdigest(), other, 'candidate')
+        files = self._delete_step('preview').get_json()['files']
+        self.assertEqual(len({f['folder'] for f in files}), 2)
+        response = self.client.post('/photos/api/inventory/duplicate-review/delete?max_copies=2',
+                                    headers={'Origin': 'http://localhost'}, json=dict(step='preview'))
+        self.assertEqual(response.status_code, 400)
+
+    @unittest.skipUnless(os.name == 'nt', 'Windows')
+    def test_delete_changed_keep(self):
+        self._recycle_pair()
+        token = self._delete_step('preview').get_json()['token']
+        token = self._delete_step('warn', token=token).get_json()['token']
+        keep = self.local_root / 'keep.jpg'
+        stamp = keep.stat().st_mtime_ns
+        keep.write_bytes(b'fake-content')
+        os.utime(keep, ns=(stamp, stamp))
+        with self.assertLogs(self.app.logger, level='ERROR'):
+            result = self._delete_step('delete', token=token, word='eliminar').get_json()
+        self.assertEqual(result['deleted'], 0)
+        self.assertTrue((self.local_root / 'candidate.jpg').exists())
+
+    def test_delete_stale_selection(self):
+        self._recycle_pair()
+        preview = self._delete_step('preview').get_json()
+        file = preview['files'][0]
+        self._save_decision(file['digest'], file['id'], 'undecided')
+        self.assertEqual(self._delete_step('warn', token=preview['token']).status_code, 400)
+        self.assertTrue((self.local_root / 'candidate.jpg').exists())
+
     def _recycle_pair(self):
         digest = hashlib.sha256(b'same-content').hexdigest()
         keep = self._record(self.local_root, 'keep.jpg')

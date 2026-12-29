@@ -1,6 +1,20 @@
 # Guía de Usuario - organizando-fotos
 
-Guía completa de todas las funcionalidades de la aplicación web para organizar archivos multimedia.
+## Primeros pasos con la versión 1.0.0
+
+1. En **Inicio → Inventario multimedia**, registra la ubicación y ejecuta el descubrimiento. Revisa la cobertura antes de lanzar SHA-256, EXIF o análisis visual.
+2. En **Explorador multimedia → Actualizar inventario**, revisa la raíz propuesta. Aunque estés dentro de una subcarpeta, la actualización abarca la ubicación registrada según su configuración. Puedes solicitar SHA-256 al finalizar.
+3. En **Fotos → Resumen de Archivos Multimedia → Modo avanzado**, usa **Comparar** para contrastar el disco con el inventario. **Actualizar** refresca los indicadores guardados. **Eliminar** afecta al resumen.
+4. En **Racing → Catálogo de competición**, revisa las identificaciones pendientes, las fotos sin identificar y los conflictos de fechas. Desde **Análisis automático** puedes ajustar los lotes y omitir carpetas. Mantén la aplicación abierta para que el Dot avance.
+5. En **Utilidades → Calidad fotográfica**, selecciona el modo general o de competición y revisa las puntuaciones.
+
+### Proteger los archivos
+
+- Antes de mover fotos, usa **Organizar fotografías** y comprueba la ubicación de destino. Evita moverlas desde fuera de la aplicación mientras haya un trabajo en curso.
+- En **Duplicados exactos**, revisa la copia que conservarás. El borrado definitivo incluye las candidatas de todas las páginas filtradas. Comprueba las rutas en ambos avisos antes de escribir `eliminar`. Esta acción no pasa por la papelera.
+- En **Mantenimiento → Crear copia de seguridad**, elige una ruta y espera al mensaje de finalización. Esta copia contiene la base principal. Guarda aparte los originales, el estado del Dot y los modelos entrenados. Consulta [las notas de versión](CHANGELOG.md) antes de actualizar.
+
+Las secciones siguientes incluyen procedimientos de versiones anteriores. Para los accesos que han cambiado, utiliza el recorrido anterior.
 
 ---
 

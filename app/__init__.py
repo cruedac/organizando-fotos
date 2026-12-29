@@ -50,10 +50,11 @@ def create_app(config_class=Config):
         app.logger.warning('No se pudo configurar logging a fichero: %s', e)
     
     # Registrar blueprints
-    from .routes import main, api, maintenance, tables, videos, photos
+    from .routes import main, api, maintenance, tables, videos, photos, racing
     app.register_blueprint(main.bp)
     app.register_blueprint(api.bp, url_prefix='/api')
     app.register_blueprint(photos.bp)
+    app.register_blueprint(racing.bp)
     app.register_blueprint(maintenance.bp)
     app.register_blueprint(tables.bp)
     app.register_blueprint(videos.bp)
@@ -107,6 +108,7 @@ def create_app(config_class=Config):
     from migrations.add_multimedia_automatic_sha import upgrade as upgrade_multimedia_automatic_sha
     from migrations.add_multimedia_metadata import upgrade as upgrade_multimedia_metadata
     from migrations.add_multimedia_metadata_workers import upgrade as upgrade_multimedia_metadata_workers
+    from migrations.add_racing_catalog import upgrade as upgrade_racing_catalog
     from migrations.add_sha_worker import upgrade as upgrade_sha_worker
     from migrations.add_worker_stability import upgrade as upgrade_worker_stability
     from app.services.multimedia_metadata_jobs import recover_metadata_jobs
@@ -135,6 +137,9 @@ def create_app(config_class=Config):
         upgrade_multimedia_metadata_workers(db.engine)
         upgrade_sha_worker(db.engine)
         upgrade_worker_stability(db.engine)
+        upgrade_racing_catalog(db.engine)
+        from app.services.racing_editions import complete_local
+        complete_local()
         db.create_all()
         recover_expired_index_jobs()
         recover_expired_visual_jobs()
@@ -157,5 +162,9 @@ def create_app(config_class=Config):
     with app.app_context():
         recover_automatic_sha(app)
     start_sha_supervisor(app)
+    from app.services.racing_scheduler import start as start_racing_scheduler
+    start_racing_scheduler(app)
+    from app.services.photo_quality import start as start_quality
+    start_quality(app)
 
     return app

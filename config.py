@@ -11,6 +11,13 @@ except Exception:  # ImportError o cualquier fallo
 # Cargar variables de entorno si está disponible
 load_dotenv()
 
+RAW_EXTENSIONS = frozenset({
+    '.3fr', '.arw', '.crw', '.cr2', '.cr3', '.dcr', '.dng', '.erf', '.fff',
+    '.iiq', '.kdc', '.mef', '.mos', '.mrw', '.nef', '.nrw', '.orf',
+    '.pef', '.raf', '.raw', '.rw2', '.rwl', '.sr2', '.srf', '.x3f',
+})
+
+
 class Config:
     # Configuración básica
     SECRET_KEY = os.getenv('SECRET_KEY', 'dev')
@@ -34,10 +41,7 @@ class Config:
     ALLOWED_EXTENSIONS = {
         'image': {
             '.jpg', '.jpeg', '.png', '.gif', '.bmp', '.tif', '.tiff', '.webp',
-            '.heic', '.heif', '.avif', '.svg', '.raw', '.cr2', '.cr3', '.nef',
-            '.nrw', '.arw', '.srf', '.sr2', '.dng', '.orf', '.rw2', '.pef',
-            '.raf', '.3fr', '.fff', '.iiq', '.kdc', '.dcr', '.mos', '.mef',
-            '.mrw', '.erf', '.rwl', '.x3f'
+            '.heic', '.heif', '.avif', '.svg', *RAW_EXTENSIONS
         },
         'video': {'.mp4', '.avi', '.mov', '.wmv', '.flv', '.mkv'},
         'audio': {'.mp3', '.wav', '.ogg', '.aac', '.flac'}

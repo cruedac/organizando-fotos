@@ -1,0 +1,28 @@
+<dialog id="pilot">
+<h2 class="h4">{{'Reasignar piloto' if reassign else 'Asignar piloto'}}</h2>
+{% if reassign %}<p>{% if tab == 'findings' %}El registro anterior quedará en Rechazados con sus indicios y el nuevo piloto se confirmará en Fotografías.{% elif tab == 'rejected' %}La propuesta anterior permanecerá en Rechazadas y el nuevo piloto aparecerá en Fotografías.{% else %}Al confirmar, la propuesta anterior pasará a Rechazadas.{% endif %} Las demás identificaciones se conservarán.</p>{% endif %}
+<p id="summary"></p>
+<section class="border rounded p-2 mb-3">
+<strong>Pilotos de la documentación</strong>
+<p class="small mb-2" id="roster-status" role="status"></p>
+<input class="form-control mb-2" type="search" id="roster-search" placeholder="Dorsal, piloto, equipo o marca" aria-label="Filtrar participantes">
+<select id="roster" size="6" class="form-select" aria-label="Participantes por categoría"></select>
+<div id="session-links" class="small mt-1"></div>
+</section>
+<label class="w-100">Inscripción existente o entrada manual
+<select name="entry" class="form-select" disabled required>
+<option value="">Selecciona una inscripción</option>
+<option value="new">+ Nueva inscripción · Escribir o revisar datos</option>
+{% for e,p,race in entries %}
+<option value="{{e.id}}" data-year="{{race.season}}" data-category="{{race.category}}">{{p.name}} · #{{e.number}} · {{race.season}} · {{race.category}} · {{race.name}} · {{race.circuit}}</option>
+{% endfor %}</select></label>
+<fieldset id="new" disabled hidden class="mt-2">
+<div class="row g-2">
+{% for k,label in [('name','Nombre del piloto'),('number','Dorsal'),('year','Temporada'),('category','Categoría'),('event','Prueba'),('circuit','Circuito'),('team','Equipo (opcional)'),('manufacturer','Marca (opcional)')] %}
+<label class="col-sm-6">{{label}}<input class="form-control" name="{{k}}" {% if loop.index<=6 %}required{% endif %} {% if k=='number' %}type="number" min="0" max="999"{% elif k=='year' %}readonly{% endif %}></label>
+{% endfor %}</div>
+</fieldset>
+<p class="small my-3">Comprueba que todas las tomas corresponden a esta prueba. Se guardarán como confirmadas y podrás volver a revisarlas desde Fotografías.</p>
+<button class="btn btn-success" name="action" value="{{'reassign' if reassign else 'assign'}}">{{'Reasignar y confirmar' if reassign else 'Asignar y confirmar'}}</button>
+<button class="btn btn-outline-secondary" id="cancel" type="button">Cancelar</button>
+</dialog>

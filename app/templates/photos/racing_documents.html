@@ -1,0 +1,91 @@
+{% extends "base.html" %}
+{% block title %}Documentación oficial · Racing{% endblock %}
+{% block content %}
+<a href="{{url_for('.catalog')}}">← Catálogo Racing</a>
+<header class="p-4 rounded my-3 text-white" style="background:#132740;border-left:6px solid #ff693b">
+<h1 class="h3">Documentación oficial</h1>
+<div>{{races|length}} clasificaciones de prueba · {{total}} versiones PDF · {{docs|length}} originales</div>
+</header>
+<details class="card p-3 mb-3"><summary>Barcelona · Categorías de apoyo de F1 · {{ support_total - support_pending|length }} de {{ support_total }} pruebas completas</summary>
+{% if support_pending %}<p class="mt-2">Pendientes de documentación · {{support_pending|join(', ')}}</p>{% endif %}
+<p>Para cada temporada con fotos de F1 se comprueban las pruebas de Barcelona de GP2, GP3, F2 y F3 al iniciar y cada 30 minutos. Las tablas históricas proceden de fuentes secundarias. Las correcciones de dorsales se contrastan con otras sesiones. <a href="https://www.motorsport-magazin.com/formel3/ergebnisse/2020/session/barcelona-startaufstellung-31153.html" target="_blank" rel="noopener">Parrilla de F3 de 2020 · Pulcini #27</a></p></details>
+<p>Abre una sesión para consultar su tabla HTML sin conexión. Los PDF de consulta se generan en tu PC. Los originales se conservan aparte.</p>
+<div class="row g-2 mb-3">
+<label class="col-md-3">Temporada<select class="form-select" id="year"><option value="">Todas</option>{% for y in years %}<option>{{y}}</option>{% endfor %}</select></label>
+<label class="col-md-3">Categoría<select class="form-select" id="category"><option value="">Todas</option>{% for c in categories %}<option>{{c}}</option>{% endfor %}</select></label>
+<label class="col-md-6">Buscar prueba o piloto<input type="search" class="form-control" id="term" placeholder="Montmeló, Barrichello…"></label>
+</div>
+<p id="matches" role="status"></p>
+{% macro original(doc) %}
+<a class="btn btn-sm btn-outline-secondary" href="{{url_for('.document',ident=doc.id)}}" target="_blank" rel="noopener">Original {{doc.kind|upper}}</a>
+{% if doc.source.startswith('https://') %}<a class="ms-2" href="{{doc.source}}" target="_blank" rel="noopener noreferrer">{{'Wikipedia · fuente secundaria' if 'wikipedia.org/' in doc.source else 'Racing Sports Cars · fuente secundaria' if 'racingsportscars.com/' in doc.source else 'Fuente en línea'}} ↗</a>{% endif %}
+{% endmacro %}
+{% for race in races %}
+<details class="card p-3 mb-2 event" data-year="{{race.start.year}}" data-category="{{race.category}}">
+<summary style="cursor:pointer"><strong>{{race.category}} · {{race.event}}</strong> · {{race.start.strftime('%d/%m/%Y')}} – {{race.end.strftime('%d/%m/%Y')}} · {{race.circuit}}</summary>
+{% for ed in versions.get(race.id, [race]) %}
+{% set doc = docs.get(ed.source.split('#')[0]) %}
+<details class="border-top mt-2 pt-2 session" id="{{'doc-' ~ doc.id if doc and ed.source==doc.source else 'session-' ~ ed.id}}">
+<summary style="cursor:pointer">{{ed.label|default('Resultados')}} · {{ed.participants|length}} {{'tripulaciones' if race.category=='ELMS' else 'pilotos'}}</summary>
+<div class="my-3">
+{% if ed.label is defined %}<a class="btn btn-sm btn-primary" target="_blank" rel="noopener" href="{{url_for('.edition_pdf',ident=ed.id)}}">Ver PDF</a>{% endif %}
+{% if doc %}{{original(doc)}}{% elif ed.source.startswith('https://www.autosport.com/') %}<a href="{{ed.source}}" target="_blank" rel="noopener">Autosport · tabla reconstruida con los dorsales de carrera</a>{% endif %}
+</div>
+<div class="table-responsive"><table class="table table-sm align-middle">
+<thead><tr><th>Pos.</th><th>Dorsal</th><th>{{'Tripulación' if race.category=='ELMS' else 'Piloto'}}</th><th>Equipo</th><th>Marca</th><th>Tiempo / diferencia</th><th>Fotos de la prueba</th></tr></thead>
+<tbody>{% for row in ed.participants %}
+{% set photos = gallery(race,row[0],row[1])|list %}
+<tr><td>{{row[4] or '–'}}</td><td>#{{row[0]}}</td>
+<td>{% if photos %}<a href="{{photos[0][0]}}">{{row[1]}}</a>{% else %}{{row[1]}}{% endif %}</td>
+<td>{{row[2]}}</td><td>{{row[3]}}</td><td>{{row[5] or '–'}}</td>
+<td>{% for href,status,count in photos %}<a class="d-block text-nowrap" href="{{href}}">{{'Confirmadas' if status=='confirmed' else 'Pendientes'}} ({{count}})</a>{% else %}–{% endfor %}</td></tr>
+{% endfor %}</tbody></table></div>
+</details>
+{% endfor %}
+</details>
+{% else %}<p>No hay clasificaciones guardadas.</p>{% endfor %}
+{% if extra %}<h2 class="h5 mt-4">Documentos adicionales</h2>{% endif %}
+{% for doc in extra %}<div class="card p-3 mb-2 text-break" id="doc-{{doc.id}}"><div>{{original(doc)}} · {{doc.source}}</div></div>{% endfor %}
+{% endblock %}
+{% block scripts %}
+<script>
+(()=>{
+ const byId=id=>document.getElementById(id);
+ const clean=s=>s.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g,'');
+ const events=[...document.querySelectorAll('details.event')];
+ function filter(){
+   const term=clean(byId('term').value.trim());
+   let n=0;
+   for(const event of events){
+     const hide=(byId('year').value && event.dataset.year!==byId('year').value) ||
+       (byId('category').value && event.dataset.category!==byId('category').value);
+     let has=false;
+     for(const session of event.querySelectorAll('.session')){
+       const all=!term || clean(event.firstElementChild.textContent).includes(term);
+       let found=false;
+       for(const row of session.querySelectorAll('tbody tr')){
+         row.hidden=!all && !clean(row.cells[2].textContent).includes(term);
+         if(!row.hidden)found=true;
+       }
+       session.hidden=!found;
+       if(found)has=true;
+     }
+     event.hidden=!!hide || !has;
+     event.style.setProperty('display',event.hidden?'none':'block','important');
+     if(!event.hidden)n++;
+   }
+   byId('matches').textContent=n+' pruebas';
+ }
+ for(const id of ['category','year','term'])byId(id).addEventListener('input',filter);
+ function showSource(){
+   const section=byId(location.hash.slice(1));
+   if(section && section.tagName==='DETAILS'){
+     section.parentElement.open=section.open=true;
+     section.scrollIntoView();
+   }
+ }
+ showSource();
+ window.addEventListener('hashchange',showSource);
+})();
+</script>
+{% endblock %}

@@ -88,6 +88,10 @@ import json
 import os
 
 bp = Blueprint('photos', __name__, url_prefix='/photos')
+from app.routes import photo_quality
+bp.add_url_rule('/quality/', 'quality', photo_quality.gallery, methods=['GET', 'POST'])
+bp.add_url_rule('/quality/status', 'quality_status', photo_quality.status)
+bp.add_url_rule('/quality/original/<int:ident>/<digest>', 'quality_original', photo_quality.original)
 bp.register_blueprint(explorer_bp)
 
 
@@ -583,6 +587,34 @@ def _duplicate_filters():
         min_size=_integer_query_arg('min_size', 0),
         max_size=_integer_query_arg('max_size'),
     )
+
+
+@bp.post('/api/inventory/duplicate-review/delete')
+def delete_duplicate_candidates():
+    from app.services.duplicate_delete import selection, authorize, delete_one
+    from app import db
+    if (request.remote_addr not in ('127.0.0.1', '::1')
+            or request.host.lower().split(':')[0] not in ('localhost', '127.0.0.1')
+            or request.headers.get('Origin') != request.host_url.rstrip('/') or not request.is_json):
+        return jsonify(error='Realiza esta operación desde el equipo local.'), 403
+    data = request.get_json()
+    if not isinstance(data, dict):
+        return jsonify(error='Solicitud inválida.'), 400
+    try:
+        rows = selection(current_app.config, _duplicate_reference(), _duplicate_filters())
+        token = authorize(rows, data)
+    except ValueError as exc:
+        return jsonify(error=str(exc)), 400
+    if token:
+        return jsonify(token=token, files=rows if data['step'] == 'preview' else [])
+    for count, row in enumerate(rows):
+        try:
+            delete_one(current_app.config, row)
+        except Exception as exc:
+            db.session.rollback()
+            current_app.logger.exception('Borrado detenido en %s', row['path'])
+            return jsonify(deleted=count, stopped=row['path'], reason=str(exc))
+    return jsonify(deleted=len(rows))
 
 
 @bp.route('/api/inventory/duplicate-review', methods=['PUT'])
@@ -1587,7 +1619,7 @@ def scan_folder_files(id, scan_id):
                 'name': image_path.name,
                 'size': format_size(file_size),
                 'thumbnail_supported': (
-                    image_extension == '.cr2'
+                    image_extension in ('.crw', '.cr2')
                     or image_extension in Image.registered_extensions()
                 ),
                 'thumbnail_url': url_for(
@@ -1633,7 +1665,7 @@ def scan_image_thumbnail(id, scan_id, filename):
     if (
         image_extension not in image_extensions
         or (
-            image_extension != '.cr2'
+            image_extension not in ('.crw', '.cr2')
             and image_extension not in Image.registered_extensions()
         )
     ):
@@ -1655,7 +1687,7 @@ def scan_image_thumbnail(id, scan_id, filename):
         abort(404)
 
     try:
-        if image_extension == '.cr2':
+        if image_extension in ('.crw', '.cr2'):
             with rawpy.imread(str(resolved_image)) as raw_image:
                 raw_thumbnail = raw_image.extract_thumb()
             if raw_thumbnail.format == rawpy.ThumbFormat.JPEG:

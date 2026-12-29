@@ -19,6 +19,7 @@ from sqlalchemy import and_, case, func, or_
 from sqlalchemy.dialects.sqlite import insert
 
 from app import db
+from config import RAW_EXTENSIONS
 from app.models.multimedia import (
     MultimediaDiscoveredFile, MultimediaDuplicateReview, MultimediaFile,
     MultimediaMetadata, MultimediaRoot,
@@ -32,11 +33,6 @@ _availability_lock = threading.Lock()
 _availability = {}
 _availability_workers = set()
 _AVAILABILITY_TTL = 15
-_RAW_EXTENSIONS = {
-    '.3fr', '.arw', '.cr2', '.cr3', '.dcr', '.dng', '.erf', '.fff',
-    '.iiq', '.kdc', '.mef', '.mos', '.mrw', '.nef', '.nrw', '.orf',
-    '.pef', '.raf', '.raw', '.rw2', '.rwl', '.sr2', '.srf', '.x3f',
-}
 
 
 class DuplicateReviewError(ValueError):
@@ -758,7 +754,7 @@ def media_thumbnail(config, source, digest, file_id):
 def _create_preview(source, cached, file_id):
 
     try:
-        if source.suffix.lower() in _RAW_EXTENSIONS:
+        if source.suffix.lower() in RAW_EXTENSIONS:
             import rawpy
 
             with rawpy.imread(str(source)) as raw_image:

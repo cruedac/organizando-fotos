@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Competiciones y carpetas · Catálogo Racing</title>
+<style>
+*{box-sizing:border-box}body{margin:auto;max-width:1080px;padding:clamp(14px,3vw,30px);font:16px/1.5 system-ui,sans-serif;background:#f4f7fb;color:#162d45}
+header{background:#132740;color:#fff;border-left:5px solid #fa7239;padding:18px;border-radius:12px}
+h1,h2,p{margin:0 0 .45rem}h1{font-size:1.55rem}h2{font-size:1.05rem}
+code{overflow-wrap:anywhere;font-size:.94em}header code{color:#ffceae}
+.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:12px;margin:16px 0}
+article,details,.listing{background:white;border:1px solid #cfdae6;padding:14px;border-radius:10px}
+article strong{color:#18598d}article p,details,.note{font-size:.91rem}summary{cursor:pointer;font-weight:650}
+details p{margin-top:.7rem}.note{color:#45617a;margin:8px 0 15px}
+.filters{display:flex;flex-wrap:wrap;gap:10px;margin-bottom:12px}
+label{flex:1 1 155px;font-size:.88rem;font-weight:600}
+input,select{display:block;width:100%;margin-top:5px;padding:8px;font:inherit;background:white;color:#162d45;border:1px solid #97aabe;border-radius:6px}
+.listing{margin-top:14px}table{width:100%;border-collapse:collapse;font-size:.88rem}
+th,td{text-align:left;padding:9px 5px;border-bottom:1px solid #dfe7ef}td:last-child,th:last-child{text-align:right}td:first-child{overflow-wrap:anywhere}
+th{background:#e8f0f9}small{display:block;color:#446887}output{display:block;margin:10px 0;font-weight:600}
+</style>
+</head>
+<body>
+<header>
+<h1>Competiciones y carpetas</h1>
+<p>El Dot busca pilotos y dorsales en las fotos de <code>{{root}}</code>.</p>
+<b>{{total}} carpetas</b> · {{'{:,}'.format(unique).replace(',', '.')}} fotos únicas con SHA-256
+</header>
+<div class="cards">
+{% for name,g in groups.items() %}
+<article><h2>{{name}}</h2>
+<strong>{{g.folders|length}} carpetas · {{'{:,}'.format(g.folders.values()|sum).replace(',', '.')}} archivos</strong>
+<p>{{g.description}}</p></article>
+{% endfor %}
+</div>
+<p class="note">Los archivos incluyen las copias. Para el análisis, el Dot cuenta una sola vez cada contenido con el mismo SHA-256. Las cifras muestran el alcance del catálogo, incluidas las fotos ya revisadas.</p>
+<details><summary>Cómo se seleccionan las fotos y qué se excluye</summary>
+<p>La ruta debe indicar una temporada de cuatro cifras, como <code>Temporada 2023</code>, y coincidir con una de las competiciones. Solo entran imágenes indexadas con una huella SHA-256 válida.</p>
+<p>En motociclismo también se reconocen nombres como <code>Moto GP</code>, <code>Gran Premio Motos</code>, <code>Gran Premio de Catalunya Motociclismo</code>, <code>Montmeló por Valencia</code> y la carpeta <code>01-montmelo</code> de junio de 2012. Una carpeta general puede contener varias categorías.</p>
+<p>Se omiten subcarpetas llamadas GP2, GP3, F4, R7, SSP, SPP, SSP300, SPP300, Supersport, Porsche, Clio, Maserati, Leon, Results, Facebook, Instagram, Web o Insta, también con prefijos numéricos como <code>01-F4</code>.</p>
+<p>Las fotos de test e IRTA se analizan localmente sin consultar clasificaciones de carrera. Para las demás, el Dot cruza la fecha de captura y la categoría con las clasificaciones disponibles. Las propuestas quedan pendientes de revisión.</p>
+</details>
+<section class="listing">
+<h2>Carpetas incluidas en el inventario</h2>
+<p class="note">Estos filtros solo cambian la lista de este documento. Cada fila cuenta los archivos que están directamente en esa carpeta.</p>
+<div class="filters">
+<label>Competición<select id="sport"><option value="">Todas</option>{% for name in groups %}<option>{{name}}</option>{% endfor %}</select></label>
+<label>Temporada<select id="year"><option value="">Todas</option>{% for year in years %}<option>{{year}}</option>{% endfor %}</select></label>
+<label>Buscar en la ruta<input type="search" id="search" placeholder="Montmeló, viernes…"></label>
+</div>
+<output id="count" aria-live="polite">{{total}} carpetas</output>
+<table><thead><tr><th>Ruta y competición</th><th>Archivos</th></tr></thead><tbody>
+{% for name,g in groups.items() %}
+{% for key,n in g.folders|dictsort(reverse=true) %}
+<tr data-sport="{{name}}" data-year="{{key[0]}}"><td><code>{{key[1]}}</code><small>{{name}}</small></td><td>{{n}}</td></tr>
+{% endfor %}
+{% endfor %}
+</tbody></table>
+</section>
+<script>
+const sport=document.getElementById('sport'),year=document.getElementById('year'),search=document.getElementById('search');
+const rows=Array.from(document.querySelectorAll('tbody tr'));
+function clean(s){return s.normalize('NFD').replace(/[\u0300-\u036f]/g,'').toLowerCase().trim()}
+function filterRows(){
+ let n=0,files=0;
+ const term=clean(search.value);
+ for(const row of rows){
+   row.hidden=!!((sport.value && row.dataset.sport!==sport.value)||(year.value && row.dataset.year!==year.value)||!clean(row.querySelector('code').textContent).includes(term));
+   if(!row.hidden){n++;files+=Number(row.cells[1].textContent)}
+ }
+ document.getElementById('count').textContent=n?n+' carpetas · '+files.toLocaleString('es-ES')+' archivos':'Sin carpetas para esta selección';
+}
+[sport,year,search].forEach(field=>field.addEventListener('input',filterRows));filterRows();
+</script>
+</body></html>

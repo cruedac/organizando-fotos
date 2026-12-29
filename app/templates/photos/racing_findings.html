@@ -1,0 +1,320 @@
+{% extends "base.html" %}
+{% block title %}Hallazgos de competición{% endblock %}
+{% block content %}
+<header class="d-flex flex-wrap justify-content-between align-items-center mb-3">
+  <div><a href="{{ url_for('racing.catalog') }}">Catálogo de competición</a>
+     · <a href="{{ url_for('.analysis') }}">Análisis automático</a>
+<a class="btn btn-sm {{'btn-warning' if alerts else 'btn-outline-secondary'}} align-self-center" href="{{url_for('.date_conflicts')}}">Conflictos de fechas ({{alerts|length}})</a>
+    <h1 class="h3 mt-2">Hallazgos de competición</h1></div>
+  <span class="badge rounded-pill bg-dark p-2">{{ total }} registros</span>
+</header>
+{% for kind, message in get_flashed_messages(with_categories=true) %}
+  <div role="status" class="alert alert-{{ kind }}">{{ message }}</div>
+{% endfor %}
+<form class="row g-2 bg-light p-3 rounded mb-4 align-items-end">
+  <label class="col-md-2">Tipo
+    <select name="kind" class="form-select"><option value="">Todos</option>
+      <option value="finding" {% if filters.kind == 'finding' %}selected{% endif %}>Otros hallazgos</option>
+      <option value="pilot" {% if filters.kind == 'pilot' %}selected{% endif %}>Pilotos</option>
+    </select>
+  </label>
+  <label class="col-md-2">Buscar en
+    <select name="field" class="form-select"><option value="">Todos los campos</option>
+      {% for key, label in fields.items() %}
+        <option value="{{ key }}" {% if filters.field == key %}selected{% endif %}>{{ label }}</option>
+      {% endfor %}
+    </select>
+  </label>
+  <label class="col-md-2">Texto
+    <input name="q" class="form-control" value="{{ filters.q }}" placeholder="Ferrari, Moto2, Spa…">
+  </label>
+  <label class="col-md-2">Temporada
+    <select name="season" class="form-select"><option value="">Todas</option>
+      {% for year in years %}<option {% if filters.season == year|string %}selected{% endif %}>{{ year }}</option>{% endfor %}
+    </select>
+  </label>
+  <label class="col-md-2">Estado
+    <select name="status" class="form-select"><option value="">Todos</option>
+      {% for key, label in states.items() %}<option value="{{ key }}" {% if filters.status == key %}selected{% endif %}>{{ label }}</option>{% endfor %}
+    </select>
+  </label>
+  <div class="col-md-2"><button class="btn btn-primary">Buscar</button>
+    <a class="btn btn-link" href="{{ url_for('.findings') }}">Limpiar</a></div>
+</form>
+<p class="small text-muted">{% if linked or additional %}
+<a href="{{url_for('.findings',kind='finding',status='linked')}}">Con piloto pendiente ({{linked.values()|select('equalto','linked')|list|length}})</a> ·
+<a href="{{url_for('.findings',kind='finding',status='resolved')}}">Resueltos por piloto ({{linked.values()|select('equalto','resolved')|list|length}})</a> ·
+<a href="{{url_for('.findings',kind='finding',status='additional')}}">Otros dorsales por comprobar ({{additional|length}})</a> · Todo el catálogo<br>
+{% endif %}Agrupados por temporada, categoría y prueba. Dentro de cada grupo se reúnen las coincidencias de piloto, dorsal, equipo y marca.</p>
+<div class="row g-3">
+{% include 'photos/_reassign_toolbar.html' %}
+{% for r in records %}
+  {% set ctx = contexts[loop.index0] %}
+  {% set sync = linked.get(r.finding_id) %}
+  {% set photo = images.get(r.sha256) %}
+  <div class="col-md-6 col-xl-4">
+    <article class="card h-100 shadow-sm text-break">
+      {% if photo %}
+        {% if not sync %}<label class="p-2 d-flex align-items-center gap-2">
+          <input form="bulk" type="checkbox" class="form-check-input m-0" name="selected"
+            value="{{'f' ~ r.finding_id if r.finding_id else 'p' ~ r.pilot_entry}}:{{r.sha256}}:{{r.status}}"
+            data-year="{{ctx.year or ''}}" data-category="{{ctx.category}}" data-driver="{{r.driver or photo.filename}}">
+          Seleccionar
+        </label>{% endif %}
+        {% set thumb = url_for('photos.get_duplicate_thumbnail', file_id=photo.id, digest=r.sha256) %}
+        <a class="position-relative" href="{{ url_for('.original', digest=r.sha256) }}" target="_blank" rel="noopener" title="Abrir a resolución completa">
+          <img class="card-img-top bg-dark" style="aspect-ratio:3/2;object-fit:contain" loading="lazy"
+               src="{{ thumb }}" alt="{{ photo.filename }}" onerror="this.hidden=true;this.parentElement.style.minHeight='3rem'">
+          <span class="badge bg-dark position-absolute bottom-0 end-0 m-2">Ampliar ↗</span>
+        </a>
+      {% endif %}
+      <div class="card-body">
+        <div class="d-flex justify-content-between mb-2">
+          <strong>{{ 'Hallazgo' if r.finding_id else 'Ficha de piloto' }}</strong>
+          <span class="badge bg-{{ {'pending':'secondary','confirmed':'success','rejected':'danger','linked':'info','resolved':'success'}[sync or r.status] }}">
+            {{ {'pending':'Pendiente','confirmed':'Confirmado','rejected':'Rechazado','linked':'Con piloto pendiente','resolved':'Resuelto por piloto'}[sync or r.status] }}
+          </span>
+        </div>
+        {% if photo and photo.id in alerts %}
+        <a class="btn btn-sm btn-warning mb-2" href="{{url_for('.date_conflicts',folder=photo.folder_path)}}">Revisar fecha · Temporada {{alerts[photo.id].season}} · {{alerts[photo.id].date or 'Alerta del Dot'}}</a>
+      {% endif %}
+      <dl class="row small">
+          {% for key, label in fields.items() if r[key] is not none %}
+            <dt class="col-5">{{ label }}</dt><dd class="col-7">{{ r[key] }}</dd>
+          {% endfor %}
+        </dl>
+        {% if r.confidence is not none %}<p>Confianza {{ (100*r.confidence)|round|int }} %</p>{% endif %}
+        <p>{{ r.evidence or 'Sin indicios registrados' }}</p>
+        {% if r.source %}Fuente
+          {% if r.source.startswith(('https://','http://')) %}<a href="{{ r.source }}" rel="noreferrer" target="_blank">{{ r.source }}</a>
+          {% else %}{{ r.source }}{% endif %}
+        {% endif %}
+        <details class="small text-muted mt-2"><summary>{{ photo.filename if photo else 'Sin copia indexada' }}</summary>
+          {{ photo.path if photo else r.sha256 }}</details>
+      </div>
+      <footer class="p-3 pt-0">
+        {% if r.finding_id in additional %}
+          <p class="small alert alert-warning">Hay otro piloto asociado a la foto. Dorsales por comprobar · {{additional[r.finding_id]|join(', ')}}</p>
+        {% endif %}
+        {% if photo %}
+{% if photo %}<button type="button" class="btn btn-sm btn-outline-primary mb-2" data-dorsal="{{url_for('.analyze_dorsal',file_id=photo.id,digest=photo.sha256)}}">Analizar dorsal</button>{% endif %}
+        <a class="btn btn-sm btn-outline-secondary mb-2" target="_blank" rel="noopener"
+           href="{{url_for('.finding_exif',file_id=photo.id,digest=photo.sha256)}}">Datos EXIF ↗</a>
+        {% endif %}
+        {% if photo and not sync %}<button type="button" class="btn btn-outline-primary mb-2" data-reassign>Reasignar</button>{% endif %}
+        {% if sync %}
+          <p class="small">Historial conservado. Este hallazgo volverá a pendientes si deja de tener un piloto compatible.</p>
+          <a href="{{url_for('.catalog',tab='confirmed' if sync=='resolved' else 'pending',season=r.season)}}">Ver pilotos {{'confirmados' if sync=='resolved' else 'pendientes'}}</a>
+        {% elif r.finding_id %}
+          <form method="post">
+            <input type="hidden" name="token" value="{{ token }}">
+            <input type="hidden" name="id" value="{{ r.finding_id }}">
+            <input type="hidden" name="previous" value="{{ r.status }}">
+            {% if r.status == 'pending' %}
+              <button type="button" class="btn btn-outline-primary" data-investigate>Búsqueda exhaustiva</button>
+              <button type="button" class="btn btn-outline-primary" data-number="{{r.number or ''}}" data-finding="{{ r.finding_id }}"
+                      data-driver="{{ r.driver or '' }}" data-photo="{{ photo.filename if photo else r.sha256 }}"
+                      data-thumb="{{ thumb if photo else '' }}" data-original="{{ url_for('.original', digest=r.sha256) if photo else '' }}">
+                {{ 'Editar piloto' if r.driver else 'Añadir piloto' }}
+              </button>
+              <button class="btn btn-success" name="action" value="confirmed">Confirmar</button>
+              <button class="btn btn-outline-danger" name="action" value="rejected">Rechazar</button>
+            {% else %}
+              <button class="btn btn-outline-secondary" name="action" value="pending">Volver a revisar</button>
+            {% endif %}
+          </form>
+        {% else %}
+          <a href="{{ url_for('.catalog', tab=r.status, season=r.season) }}">Ver en el catálogo de pilotos</a>
+        {% endif %}
+      </footer>
+    </article>
+  </div>
+{% else %}
+  <p class="text-center p-5">No hay registros con estos filtros.</p>
+{% endfor %}
+</div>
+{% if pages > 1 %}
+<nav class="d-flex justify-content-center gap-3 my-4">
+  {% if page > 1 %}<a href="{{ url_for('.findings', page=page-1, **filters) }}">Anterior</a>{% endif %}
+  {{ page }} / {{ pages }}
+  {% if page < pages %}<a href="{{ url_for('.findings', page=page+1, **filters) }}">Siguiente</a>{% endif %}
+</nav>
+{% endif %}
+{% include 'photos/_reassign_form.html' %}
+<dialog id="pilot-dialog"  class="card border-0 shadow p-3" style="width:min(94vw,540px);max-height:92vh;overflow:auto;margin:auto" aria-labelledby="pilot-title">
+  <form method="post">
+    <h2 class="h5" id="pilot-title">Identificar al piloto</h2>
+    <input type="hidden" name="token" value="{{ token }}">
+    <input type="hidden" name="id">
+    <input type="hidden" name="before">
+    <input type="hidden" name="previous" value="pending">
+    <a target="_blank" rel="noopener"></a>
+    <p class="small text-break mt-2" id="pilot-photo"></p>
+    <div hidden id="investigation" class="mb-3 small">
+      <p>Se consultan resultados deportivos locales y en Internet. La fotografía permanece en tu PC.</p>
+      <input type="hidden" name="before_number" disabled>
+      <label for="lookup-number">Dorsal del hallazgo</label>
+      <div class="input-group">
+        <input id="lookup-number" name="number" disabled required inputmode="numeric" pattern="[0-9]{1,3}" maxlength="3" class="form-control">
+        <button id="investigate-again" class="btn btn-outline-primary" type="button">Buscar</button>
+      </div>
+      <div id="investigation-results" role="status" class="mt-2"></div>
+      <small>Al guardar se actualizarán el dorsal y el nombre de este hallazgo.</small>
+    </div>
+    <label for="pilot-name">Nombre del piloto</label>
+    <input class="form-control mb-2" id="pilot-name" name="driver" autocomplete="off" role="combobox"
+      aria-autocomplete="list" aria-controls="pilot-suggestions" aria-expanded="false" required maxlength="150" pattern=".*\S.*" autofocus>
+    <div id="pilot-suggestions" role="listbox" aria-label="Sugerencias de pilotos" hidden
+         class="list-group mb-2" style="max-height:24vh;overflow:auto"></div>
+    <p class="small">Elige una sugerencia o escribe un nombre nuevo. El nombre se guardará en este hallazgo. Puedes dejarlo pendiente o confirmarlo ahora.</p>
+    <div class="d-flex gap-2 flex-wrap">
+      <button class="btn btn-primary" name="action" value="driver">Guardar</button>
+      <button class="btn btn-success" name="action" value="driver_confirm">Guardar y confirmar</button>
+      <button type="button" class="btn btn-outline-secondary" id="cancel-pilot">Cancelar</button>
+    </div>
+  </form>
+</dialog>
+<style>#pilot-dialog:not([open]){display:none} #pilot-dialog::backdrop{background:#071526aa}</style>
+{% endblock %}
+{% block scripts %}
+{% include 'photos/_dorsal.html' %}
+<script>
+(() => {
+{% include 'photos/_reassign.js' %}
+})();
+(() => {
+  const dialog = document.getElementById('pilot-dialog');
+  const fields = dialog.querySelector('form').elements;
+  const suggestions = document.getElementById('pilot-suggestions');
+  const fold = value => value.normalize('NFD').replace(/[\u0300-\u036f]/g,'').toLowerCase().trim();
+  const names = {{pilot_names|tojson}}.map(name=>[name,fold(name)]);
+  let active = -1;
+  function hideNames(){
+    active = -1;
+    suggestions.replaceChildren();
+    suggestions.hidden = true;
+    fields.driver.setAttribute('aria-expanded','false');
+    fields.driver.removeAttribute('aria-activedescendant');
+  }
+  function selectName(name){
+    fields.driver.value = name;
+    hideNames();
+    fields.driver.focus();
+  }
+  fields.driver.addEventListener('input',()=>{
+    hideNames();
+    const terms = fold(fields.driver.value).split(/\s+/);
+    if(!terms[0])return;
+    for(const [name,key] of names){
+      if(!terms.every(term=>key.includes(term)))continue;
+      const option=document.createElement('div');
+      option.id='pilot-option-'+suggestions.childElementCount;
+      option.className='list-group-item list-group-item-action py-1';
+      option.style.cursor='pointer';
+      option.setAttribute('role','option');
+      option.textContent=name;
+      option.onmousedown=e=>e.preventDefault();
+      option.onclick=()=>selectName(name);
+      suggestions.append(option);
+      if(suggestions.childElementCount===8)break;
+    }
+    suggestions.hidden=!suggestions.childElementCount;
+    fields.driver.setAttribute('aria-expanded',String(!suggestions.hidden));
+  });
+  fields.driver.addEventListener('keydown',e=>{
+    if(suggestions.hidden)return;
+    const items=suggestions.children;
+    if(e.key==='Escape'){e.preventDefault();hideNames();return;}
+    if(e.key==='Enter' && active>=0){e.preventDefault();selectName(items[active].textContent);return;}
+    if(!['ArrowDown','ArrowUp'].includes(e.key))return;
+    e.preventDefault();
+    active=e.key==='ArrowDown'?(active+1)%items.length:(active<=0?items.length:active)-1;
+    Array.from(items).forEach((item,i)=>{
+      item.classList.toggle('active',i===active);
+      item.setAttribute('aria-selected',String(i===active));
+    });
+    fields.driver.setAttribute('aria-activedescendant',items[active].id);
+    items[active].scrollIntoView({block:'nearest'});
+  });
+  fields.driver.addEventListener('blur',hideNames);
+  dialog.addEventListener('close',hideNames);
+  const panel = document.getElementById('investigation');
+  const output = document.getElementById('investigation-results');
+  let serial = 0;
+  async function investigate(){
+    const ticket=++serial;
+    const number=fields.number.value;
+    output.textContent='Consultando clasificaciones y sesiones…';
+    try {
+      const response=await fetch({{url_for('.investigate_finding')|tojson}},{
+        method:'POST',body:new URLSearchParams({token:fields.token.value,id:fields.namedItem('id').value,number})
+      });
+      if(!response.ok)throw Error();
+      const data=await response.json();
+      if(ticket!==serial)return;
+      output.textContent=data.message;
+      const line=(text,style='')=>{
+        const el=document.createElement('div');
+        el.className='my-2 '+style;
+        el.textContent=text;
+        output.append(el);
+        return el;
+      };
+      for(const warning of data.warnings||[])line(warning,'fw-bold');
+      for(const c of data.choices||[]){
+        line(c.name+' · '+c.team+' · '+c.event+' · '+c.category,'fw-bold');
+        if(c.conflict)line('La marca detectada no coincide. Revisa el dorsal y la foto antes de guardar.','text-danger');
+        const sources=line('');
+        for(const url of c.sources){
+          if(!url.startsWith('https://'))continue;
+          const link=document.createElement('a');
+          link.href=url; link.target='_blank'; link.rel='noopener noreferrer';
+          link.textContent=(url.match(/practice\/(\d)/)?'Libres '+RegExp.$1:
+             url.endsWith('qualifying')?'Clasificación':'Resultado')+' ';
+          sources.append(link);
+        }
+        if(!c.conflict){
+          const pick=document.createElement('button');
+          pick.type='button'; pick.className='btn btn-sm btn-outline-primary';
+          pick.textContent='Usar '+c.name;
+          pick.onclick=()=>{fields.driver.value=c.name;fields.driver.focus();};
+          output.append(pick);
+        }
+      }
+    } catch {if(ticket===serial)output.textContent='Consulta no disponible. Revisa la conexión o actualiza el hallazgo.';}
+  }
+  document.getElementById('investigate-again').onclick=investigate;
+  fields.number.oninput=()=>{serial++;output.textContent='Pulsa Buscar para comprobar el dorsal.';fields.driver.value='';};
+  document.querySelectorAll('[data-investigate]').forEach(button=>button.onclick=()=>{
+    button.closest('form').querySelector('[data-finding]').click();
+    panel.hidden=false;
+    fields.number.disabled=fields.before_number.disabled=false;
+    investigate();
+  });
+  document.querySelectorAll('[data-finding]').forEach(button => button.addEventListener('click', () => {
+    const data = button.dataset;
+    serial++;
+    panel.hidden=true;
+    fields.number.disabled=fields.before_number.disabled=true;
+    fields.number.value=fields.before_number.value=data.number;
+    fields.namedItem('id').value = data.finding;
+    fields.before.value = fields.driver.value = data.driver;
+    dialog.querySelector('#pilot-photo').textContent = data.photo;
+    const link = dialog.querySelector('a');
+    link.hidden = !data.thumb;
+    if (data.thumb) {
+      link.href = data.original;
+      const preview = new Image();
+      preview.className = 'w-100 rounded';
+      preview.style.cssText = 'max-height:30vh;object-fit:contain';
+      preview.alt = 'Ampliar foto';
+      preview.src = data.thumb;
+      link.replaceChildren(preview);
+    }
+    dialog.showModal();
+    fields.driver.select();
+  }));
+  document.getElementById('cancel-pilot').onclick = () => dialog.close();
+})();
+</script>
+{% endblock %}

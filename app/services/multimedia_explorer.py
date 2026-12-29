@@ -463,6 +463,11 @@ def scan_inventory(paths, *, descendants, sha_only=False):
             for row in db.session.execute(query).mappings():
                 for counts in targets[row.folder_id]:
                     counts.update({k: row[k] for k in ('media', 'sha', 'exif', 'images', 'visual')})
+    if descendants and not sha_only:
+        for path, counts in totals.items():
+            exact = matches.get(path)
+            if exact:
+                counts.update(folder_id=exact.id, root_id=exact.root_id, generation=exact.discovery_generation)
     return {ident: totals.get(key(path)) for ident, path in paths.items()}
 
 
@@ -772,11 +777,11 @@ def render_original(source):
     """Render formats without native browser support at full resolution in memory."""
     from io import BytesIO
     from PIL import Image, ImageOps
-    from app.services.duplicate_review import _RAW_EXTENSIONS
+    from config import RAW_EXTENSIONS
 
     output = BytesIO()
     limit = int(current_app.config.get('VISUAL_MAX_IMAGE_PIXELS', 40000000))
-    if source.suffix.lower() in _RAW_EXTENSIONS:
+    if source.suffix.lower() in RAW_EXTENSIONS:
         import rawpy
         try:
             with rawpy.imread(str(source)) as raw:

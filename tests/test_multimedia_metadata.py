@@ -226,8 +226,9 @@ class MultimediaMetadataTestCase(unittest.TestCase):
         endpoint = '/photos/api/inventory/metadata/jobs'
         payload = {'root_id': scope[0], 'generation': scope[1], 'relative_path': ''}
         dashboard = client.get('/photos/inventory')
-        self.assertIn(b'id="metadataPanel"', dashboard.data)
-        self.assertIn(b'multimedia_metadata.js', dashboard.data)
+        self.assertIn(b'data-force="metadata"', dashboard.data)
+        self.assertIn(b'multimedia_inventory.js', dashboard.data)
+        self.assertIn(endpoint.encode(), dashboard.data)
         with patch('app.services.multimedia_metadata_worker.start_metadata_process') as launch:
             normal = client.post(endpoint, json=payload)
             self.assertEqual(normal.status_code, 202)

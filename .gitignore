@@ -235,3 +235,13 @@ cython_debug/
 marimo/_static/
 marimo/_lsp/
 __marimo__/
+
+data/dot_carreras.sqlite*
+data/dot_carreras.lock
+
+/data/racing_training/
+
+# Estado local y resultados de pruebas de Racing
+/data/*.lock
+/data/comparativa_*.csv
+/data/cobertura_barcelona_categorias_f1.csv

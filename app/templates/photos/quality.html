@@ -1,0 +1,120 @@
+{% extends "base.html" %}
+{% block title %}Calidad fotográfica{% endblock %}
+{% block styles %}
+<style>
+.quality .hero{background:#132740;color:#fff;border-left:5px solid #fb662e;border-radius:12px}
+.quality .card{border-radius:12px;overflow:hidden}
+.quality .shot{display:block;background:#071221}
+.quality .shot img{width:100%;height:230px;object-fit:contain}
+.quality .val{font-size:1.55rem;font-weight:700;font-variant-numeric:tabular-nums}
+.quality .controls label{font-size:.875rem;flex:1 1 125px}
+.quality summary{cursor:pointer}
+.quality .progress{height:6px}
+</style>
+{% endblock %}
+{% block content %}
+<div class="quality pb-4">
+<a class="btn btn-sm btn-outline-secondary mb-3" href="{{ url_for('main.utilities') }}">← Volver a Utilidades</a>
+<header class="hero p-4 d-flex flex-wrap justify-content-between align-items-center gap-3">
+<div><h1 class="h3">Calidad fotográfica</h1>Inventario completo · Análisis local · Originales protegidos</div>
+<div><strong class="val">{{ total }}</strong> fotos analizadas · <a class="text-white" href="{{ url_for('photos.quality',band='errors') }}">{{ errors }} errores</a></div>
+</header>
+{% for kind,text in get_flashed_messages(with_categories=true) %}<p role="status" class="alert alert-{{kind}} mt-2">{{text}}</p>{% endfor %}
+<section class="card p-3 my-3">
+<div class="d-flex flex-wrap gap-2 justify-content-between">
+<strong id="job">{{ state.message or 'Sin lotes' }} · {{state.done}}/{{state.target}} · {{state.errors}} errores</strong>
+<span id="next">{{ 'Programado' if state.enabled else 'Programación desactivada' }}</span>
+<a href="{{ request.full_path }}">Actualizar resultados</a>
+</div>
+<div class="progress my-2"><div id="bar" class="progress-bar" style="width:{{100*state.done/(state.target or 1)}}%"></div></div>
+<form method="post" class="d-flex flex-wrap gap-2 align-items-end controls">
+<input type="hidden" name="token" value="{{token}}">
+<label>Fotos por lote<input class="form-control" type="number" min="1" max="2000" name="quantity" required value="{{state.quantity}}"></label>
+<label>Intervalo (min)<input class="form-control" type="number" min="1" max="10080" name="minutes" required value="{{state.minutes}}"></label>
+<label style="flex-basis:210px">Modo de análisis<select name="mode" class="form-select">
+{% for key,label in [('auto','Automático por carpeta'),('general','General'),('sport','Competición')] %}
+<option value="{{key}}" {{'selected' if state.mode==key}}>{{label}}</option>{% endfor %}</select></label>
+{% for key,label,style in [('save','Guardar','outline-primary'),('run','Ejecutar lote','primary'),('enable','Reanudar' if state.done else 'Activar','success'),('pause','Pausar','outline-danger')] %}
+<button class="btn btn-{{style}}" name="action" value="{{key}}" {% if key=='pause' %}formnovalidate{% elif state.running %}disabled{% endif %}>{{label}}</button>
+{% endfor %}
+</form>
+<small class="mt-2">Se recorren fotos indexadas con SHA-256 mientras el servidor esté abierto. En automático, Carreras usa competición y el resto usa general. Los filtros solo cambian la vista.</small>
+</section>
+{% if compare %}
+<a href="{{link(compare=None)}}">← Volver a los resultados</a>
+<h2 class="h5 mt-3">Posible ráfaga · {{count}} fotos por puntuación</h2>
+<p>Se comparan tomas similares de la misma cámara y carpeta a un máximo de tres segundos de la foto elegida.</p>
+{% else %}
+<form class="controls d-flex flex-wrap align-items-end gap-2 mb-3">
+<label>Calidad<select class="form-select" name="band"><option value="">Todas</option>
+{% for low,name in bands %}<option value="{{low}}" {{'selected' if args.band==low|string}}>{{name}} ({{low}}+)</option>{% endfor %}
+<option value="errors" {{'selected' if args.band=='errors'}}>Errores</option></select></label>
+<label>Modo<select class="form-select" name="mode"><option value="">Todos</option><option value="sport" {{'selected' if args.mode=='sport'}}>Competición</option><option value="general" {{'selected' if args.mode=='general'}}>General</option></select></label>
+<label>Cámara<select class="form-select" name="camera"><option value="">Todas</option>{% for camera in cameras %}<option {{'selected' if args.camera==camera}}>{{camera}}</option>{% endfor %}</select></label>
+{% for key,label in [('year','Temporada'),('rider','Piloto confirmado'),('folder','Carpeta')] %}
+<label>{{label}}<input class="form-control" name="{{key}}" value="{{args.get(key,'')}}" {% if key=='year' %}type="number" min="1900" max="9999"{% endif %}></label>
+{% endfor %}
+<label>Orden<select class="form-select" name="sort">{% for key,label in [('','Recientes'),('best','Mejores'),('worst','Menor nota'),('date','Captura')] %}<option value="{{key}}" {{'selected' if args.sort==key}}>{{label}}</option>{% endfor %}</select></label>
+<button class="btn btn-primary">Filtrar</button><a class="btn btn-outline-secondary" href="{{url_for('photos.quality')}}">Limpiar</a>
+</form>
+{% endif %}
+<details class="small mb-3"><summary>Cómo se calcula la puntuación</summary>
+Se estima el detalle, la exposición, el contraste, el ruido y la resolución sobre una imagen reducida. Competición prioriza el detalle central y tolera el fondo borroso. Las pistas de movimiento o encuadre pueden deberse a la escena. Revisa el original antes de decidir. Una nota manual prevalece sobre la automática. Deja el campo vacío para recuperarla. Ninguna puntuación elimina archivos.</details>
+<div class="d-flex align-items-center justify-content-between mb-2"><strong>{{count}} resultados</strong><span>Página {{page}} de {{pages}}</span></div>
+<div class="row g-3">
+{% for q,f,value,label,n,best in cards %}
+<div class="{{'col-lg-6' if compare else 'col-md-6 col-xl-4'}}">
+<article class="card h-100">
+{% if q.metrics %}
+<a class="shot" target="_blank" rel="noopener" title="Abrir original" href="{{url_for('photos.quality_original',ident=f.id,digest=q.sha256)}}">
+<img loading="lazy" src="{{url_for('photos.get_duplicate_thumbnail',file_id=f.id,digest=q.sha256)}}" alt="{{f.filename}}"></a>
+{% endif %}
+<div class="card-body">
+<form method="post">
+<input type="hidden" name="token" value="{{token}}"><input type="hidden" name="digest" value="{{q.sha256}}">
+{% if q.error %}<p class="text-break">{{f.path}} · {{q.error}}</p><button class="btn btn-outline-primary" name="action" value="retry">Devolver a pendientes</button>
+{% else %}
+{% set m=q.metrics %}
+<div class="d-flex gap-2 align-items-center"><strong class="val">{{value}}<small class="fs-6">/100</small></strong>
+<span class="badge bg-{{'success' if value>=75 else 'primary' if value>=60 else 'secondary'}}">{{label}}</span>
+{% if best and n>1 %}<span class="badge bg-dark">Mejor de la serie</span>{% endif %}</div>
+<strong class="text-break">{{f.filename}}</strong>
+<div class="small">{{q.camera or 'Sin cámara'}} · {{q.captured or 'Sin fecha'}}</div>
+<p class="small mb-1">{{'Competición' if q.mode=='sport' else 'General'}} · {{m.width|int}} × {{m.height|int}} · {{m.source}}</p>
+{% if q.manual is not none %}<strong>Nota manual · Automática {{q.score}}</strong>{% endif %}
+<div class="small">
+{% if m.center < m.edge * 0.67 %}Más detalle en los bordes. Revisa el encuadre y el foco.{% elif m.center > m.edge * 2 and q.mode=='sport' %}Centro más definido que el fondo. Posible barrido.{% endif %}
+{% if m.direction>0.6 %}Bordes direccionales. Revisa el movimiento.{% endif %}
+{% if m.bright>5 %}Posibles luces quemadas.{% endif %}{% if m.dark>5 %}Sombras profundas.{% endif %}
+</div>
+<details class="small text-break my-2"><summary>Mediciones y ubicación</summary>
+Detalle central {{m.center|round(1)}} · Global {{m.detail|round(1)}} · Bordes {{m.edge|round(1)}}<br>
+Sombras {{m.dark|round(1)}} % · Luces {{m.bright|round(1)}} % · Contraste {{m.contrast|int}}/255 · Ruido estimado {{m.noise|round(1)}}<br>{{f.path}}
+<br><button name="action" value="mode" class="btn btn-sm btn-outline-secondary mt-2">Cambiar a {{'general' if q.mode=='sport' else 'competición'}}</button></details>
+{% if n>1 and not compare %}<a class="btn btn-sm btn-outline-primary mb-2" href="{{link(compare=q.sha256)}}">Comparar {{n}} tomas</a>{% endif %}
+<div class="input-group input-group-sm"><span class="input-group-text">Nota manual</span><input aria-label="Nota manual" class="form-control" type="number" name="manual" min="0" max="100" placeholder="0–100" value="{{q.manual if q.manual is not none else ''}}"><button class="btn btn-primary" name="action" value="rate">Guardar</button></div>
+{% endif %}
+</form></div></article></div>
+{% else %}<p>No hay resultados para esta selección.</p>{% endfor %}
+</div>
+<nav class="d-flex justify-content-between my-4">{% if page>1 %}<a href="{{link(page=page-1)}}">← Anterior</a>{% endif %}{% if page<pages %}<a class="ms-auto" href="{{link(page=page+1)}}">Siguiente →</a>{% endif %}</nav>
+</div>
+{% endblock %}
+{% block scripts %}
+<script>
+async function qualityStatus(){
+ if(document.hidden)return;
+ try{
+ const res=await fetch({{url_for('photos.quality_status')|tojson}},{cache:'no-store'});
+ if(!res.ok)return;
+ const s=await res.json();
+ document.getElementById('job').textContent=s.message+' · '+s.done+'/'+s.target+' · '+s.errors+' errores';
+ document.getElementById('bar').style.width=(100*s.done/(s.target||1))+'%';
+ document.getElementById('next').textContent=s.enabled?'Próximo lote · '+new Date(s.due*1000).toLocaleString():'Programación desactivada';
+ document.querySelectorAll('section button:not([value="pause"])').forEach(b=>b.disabled=s.running);
+ }catch{}
+}
+qualityStatus();
+setInterval(qualityStatus,5000);
+</script>
+{% endblock %}

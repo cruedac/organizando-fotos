@@ -2,7 +2,7 @@
 {% block title %}Explorador multimedia{% endblock %}
 {% block main_class %}container-fluid mt-2 px-3 px-xl-4{% endblock %}
 {% block styles %}
-<link rel="stylesheet" href="{{ url_for('static', filename='css/multimedia_explorer.css') }}">
+<link rel="stylesheet" href="{{ url_for('static', filename='css/multimedia_explorer.css', v='20261228-update1') }}">
 {% endblock %}
 {% block content %}
 <div id="multimedia-explorer" data-roots-url="{{ url_for('photos.multimedia_explorer.roots') }}"
@@ -12,11 +12,36 @@
         <nav class="explorer-links" aria-label="Multimedia">
             <button type="button" class="btn btn-sm btn-outline-secondary" id="explorer-toggle-tree"
                     aria-controls="explorer-sidebar" aria-expanded="true">Ocultar árbol</button>
+            <button type="button" class="btn btn-sm btn-outline-primary" id="explorer-update" disabled>Actualizar inventario</button>
+            <a id="open-organizer" href="{{url_for('racing.organize')}}">Organizar fotografías</a>
             <a id="explorer-inventory" href="{{ url_for('photos.inventory_dashboard') }}">Inventario multimedia</a>
             <a href="{{ url_for('photos.duplicate_review_page') }}">Duplicados multimedia</a>
         </nav>
     </header>
     <div id="explorer-notice" class="explorer-notice" role="status" hidden></div>
+    <div id="explorer-update-panel" class="explorer-notice text-break" hidden>
+        <span id="explorer-update-status" role="status"></span>
+        <a id="explorer-update-detail" target="_blank" rel="noopener" hidden>Ver trabajo</a>
+        <button type="button" class="btn btn-sm btn-outline-secondary" id="explorer-update-retry" hidden>Consultar progreso</button>
+    </div>
+    <dialog id="explorer-update-dialog" class="rounded border" aria-labelledby="explorer-update-title">
+        <h2 class="h5" id="explorer-update-title">Actualizar inventario</h2>
+        <form id="explorer-update-form" data-url="{{ url_for('photos.start_inventory_discovery') }}"
+              data-detail="{{ url_for('photos.inventory_discovery_job_detail', job_id=0) }}">
+            <label for="explorer-update-root">Ubicación registrada</label>
+            <select id="explorer-update-root" class="form-select my-2" required></select>
+            <p id="explorer-update-range" class="text-break fw-bold"></p>
+            <p>Se buscarán carpetas y archivos nuevos, modificados o ausentes. Si estás en una subcarpeta, se revisará la ubicación indicada arriba. Los originales se conservarán.</p>
+            <label class="d-flex gap-2 mb-3">
+                <input type="checkbox" class="form-check-input flex-shrink-0" id="explorer-update-sha">
+                Calcular también los SHA-256 pendientes de esta ubicación al finalizar
+            </label>
+            <div class="d-flex justify-content-end gap-2">
+                <button type="button" class="btn btn-outline-secondary" id="explorer-update-cancel">Cancelar</button>
+                <button type="submit" class="btn btn-primary">Iniciar actualización</button>
+            </div>
+        </form>
+    </dialog>
     <noscript><p>Activa JavaScript para consultar las carpetas y los archivos.</p></noscript>
     <div class="explorer-layout">
         <aside id="explorer-sidebar" class="card explorer-sidebar" aria-labelledby="explorer-roots-title">
@@ -135,5 +160,5 @@
 </div>
 {% endblock %}
 {% block scripts %}
-<script src="{{ url_for('static', filename='js/multimedia_explorer.js') }}" defer></script>
+<script src="{{ url_for('static', filename='js/multimedia_explorer.js', v='20261228-update1') }}" defer></script>
 {% endblock %}

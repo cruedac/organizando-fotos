@@ -127,6 +127,10 @@ class MultimediaExplorerTests(unittest.TestCase):
         self.assertTrue(summaries[str(parent_id)]['partial'])
         self.assertIsNone(summaries[str(sibling_id)])
         total = summaries[str(ident)]
+        self.assertEqual(self.get('/scan-inventory', only_id=ident), {str(ident): total})
+        self.assertEqual(total['folder_id'], self.base_id)
+        self.assertEqual(total['root_id'], self.root_id)
+        self.assertNotIn('folder_id', summaries[str(parent_id)])
         self.assertEqual((total['files'], total['media'], total['sha'], total['exif']), (4, 3, 2, 1))
         self.assertEqual((total['images'], total['visual']), (2, 2))
         rows = self.get('/scan-inventory', summary_id=ident)
@@ -317,10 +321,10 @@ class MultimediaExplorerTests(unittest.TestCase):
         return response.get_json()
 
     def test_explorer_screen_is_linked_from_the_main_menu(self):
-        from app.routes import main, maintenance, videos
+        from app.routes import main, maintenance, videos, racing
 
         self.app.template_folder = str(Path(__file__).resolve().parents[1] / 'app' / 'templates')
-        for routes in (main, maintenance, videos):
+        for routes in (main, maintenance, videos, racing):
             self.app.register_blueprint(routes.bp)
         response = self.client.get('/photos/explorer')
         self.assertEqual(response.status_code, 200)
@@ -329,6 +333,10 @@ class MultimediaExplorerTests(unittest.TestCase):
         self.assertIn('data-roots-url="/photos/api/explorer/roots"', page)
         self.assertIn('id="explorer-breadcrumbs"', page)
         self.assertIn('js/multimedia_explorer.js', page)
+        self.assertIn('id="explorer-update"', page)
+        self.assertIn('data-url="/photos/api/inventory/discovery/jobs"', page)
+        self.assertIn('data-detail="/photos/inventory/discovery/jobs/0"', page)
+        self.assertIn('id="explorer-update-sha"', page)
 
     def test_inventory_progress(self):
         import json
@@ -440,7 +448,9 @@ class MultimediaExplorerTests(unittest.TestCase):
             listing = self.get('/files', limit=50)['items']
             self.assertEqual(len(steps), small)
             self.assertLessEqual(small, 3)
-            self.assertTrue(all('payload' not in statement for statement in steps))
+            # The location column extracts a scalar in SQLite. Never fetch the whole JSON.
+            for statement in steps:
+                self.assertNotIn('payload', statement.replace('json_extract(multimedia_metadata.payload, ?)', ''))
         finally:
             event.remove(self.engine, 'before_cursor_execute', capture)
         by_path = {row['path']: row for row in listing}

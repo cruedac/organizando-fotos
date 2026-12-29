@@ -15,7 +15,7 @@ from time import monotonic
 
 
 EXTENSIONS = frozenset("""
-    .jpg .jpeg .heic .heif .avif .png .tif .tiff .webp .dng .cr2 .cr3 .nef .nrw
+    .jpg .jpeg .heic .heif .avif .png .tif .tiff .webp .dng .crw .cr2 .cr3 .nef .nrw
     .arw .raf .rw2 .orf .pef .srw .raw .3fr .erf .fff .iiq .mos .rwl .x3f
     .mp4 .mov .m4v .mkv .avi .webm .mts .m2ts .mpg .mpeg .wmv .3gp .xmp
 """.split())

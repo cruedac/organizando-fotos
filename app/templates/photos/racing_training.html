@@ -1,0 +1,91 @@
+{% extends "base.html" %}
+{% block title %}Entrenamiento de dorsales{% endblock %}
+{% block content %}
+<a href="{{url_for('.catalog',tab='confirmed')}}">← Fotografías confirmadas</a>
+<h1 class="h3 my-3">Entrenamiento de dorsales</h1>
+{% for category,message in get_flashed_messages(with_categories=true) %}
+<div class="alert alert-{{category}}">{{message}}</div>
+{% endfor %}
+{% if digest %}
+<form method="post" class="card card-body mb-4">
+<input type="hidden" name="token" value="{{token}}">
+<input type="hidden" name="number" value="{{number}}">
+<input type="hidden" name="box" id="box">
+<div class="d-flex align-items-center gap-3 flex-wrap">
+<h2 class="h5 mb-0">Marca el dorsal #{{number}}</h2>
+<label>Ampliación <input type="range" min="100" max="500" step="25" value="100" id="zoom"></label>
+<button class="btn btn-success" name="action" value="save" id="save" disabled>Guardar marca</button>
+{% if mark %}<button class="btn btn-outline-danger" name="action" value="remove">Retirar marca</button>{% endif %}
+</div>
+<p class="my-2">Arrastra sobre las cifras completas, sin incluir patrocinadores. Para corregir la marca vuelve a dibujarla. Si el dorsal no se distingue, deja la foto sin marcar.</p>
+<div style="overflow:auto;max-height:68vh">
+<div id="frame" style="position:relative;width:100%;touch-action:none;cursor:crosshair">
+<img id="sample" style="display:block;width:100%;user-select:none" draggable="false" alt="Foto del dorsal {{number}}" src="{{url_for('.original',digest=digest)}}">
+<div id="rect" hidden style="position:absolute;border:3px solid #ffda44;box-shadow:0 0 0 1px #111,inset 0 0 0 1px #111;pointer-events:none"></div>
+</div></div>
+<small id="status" role="status"></small>
+</form>
+<script>
+(()=>{
+ const by=id=>document.getElementById(id), frame=by('frame'), rect=by('rect');
+ let start=null, last={{ mark|tojson }};
+ function draw(box){
+   rect.hidden=!box;
+   if(!box)return;
+   const [x,y,a,b]=box;
+   Object.assign(rect.style,{left:x*100+'%',top:y*100+'%',width:(a-x)*100+'%',height:(b-y)*100+'%'});
+   by('box').value=JSON.stringify(box);
+ }
+ function point(e){
+   const b=frame.getBoundingClientRect();
+   return [(e.clientX-b.left)/b.width,(e.clientY-b.top)/b.height].map(v=>Math.max(0,Math.min(1,v)));
+ }
+ function move(e){
+   const [x,y]=start,[a,b]=point(e);
+   return [Math.min(x,a),Math.min(y,b),Math.max(x,a),Math.max(y,b)];
+ }
+ draw(last);
+ by('zoom').oninput=e=>frame.style.width=e.target.value+'%';
+ frame.onpointerdown=e=>{
+   if(!e.isPrimary||e.button!==0||!by('sample').naturalWidth)return;
+   frame.setPointerCapture(e.pointerId); start=point(e);
+ };
+ frame.onpointermove=e=>{if(start&&e.isPrimary)draw(move(e));};
+ frame.onpointercancel=()=>{start=null;draw(last);};
+ frame.onpointerup=e=>{
+   if(!start||!e.isPrimary)return;
+   const box=move(e), [x,y,a,b]=box, im=by('sample');
+   start=null;
+   if((a-x)*im.naturalWidth<8||(b-y)*im.naturalHeight<8||(a-x)*(b-y)>.6){
+     draw(last);by('status').textContent='Ajusta el tamaño del recuadro.';return;
+   }
+   draw(box);last=box;by('save').disabled=false;
+   by('status').textContent='Marca pendiente de guardar.';
+ };
+})();
+</script>
+{% endif %}
+<section class="card card-body">
+<h2 class="h5">Detector local · {{count}} marcas guardadas</h2>
+<p>Entrena con al menos cinco fotografías distintas confirmadas. El proceso puede tardar varios minutos. Los cambios se aplican al guardar una versión nueva. Los originales y las decisiones de revisión se conservan.</p>
+<form method="post" class="d-flex gap-2 flex-wrap align-items-center" onsubmit="this.querySelector('output').textContent='Procesando…'">
+<input type="hidden" name="token" value="{{token}}">
+<button class="btn btn-primary" name="action" value="train" {% if count<5 %}disabled{% endif %}>Entrenar nueva versión</button>
+<label>Versión activa <select name="version" class="form-select">
+<option value="">Solo detector de serie</option>
+{% for name,total in versions %}<option value="{{name}}" {% if name==active %}selected{% endif %}>{{name}} · {{total}} marcas</option>{% endfor %}
+</select></label>
+<button class="btn btn-outline-primary" name="action" value="activate">Usar versión</button>
+<output></output>
+</form></section>
+{% if marks %}
+<details class="mt-3"><summary>Revisar las marcas guardadas ({{count}})</summary>
+<div class="d-flex flex-wrap gap-2 my-3">
+{% for m in marks %}
+{% if (m.digest,m.entry) in valid %}
+<a class="btn btn-outline-primary" href="{{url_for('.training',digest=m.digest,entry=m.entry)}}">#{{m.number}} · {{m.digest[:8]}} · {{'Manual' if m.source=='manual' else 'Revisada'}}</a>
+{% else %}<span class="text-muted">#{{m.number}} · {{m.digest[:8]}} · Sin confirmar, omitida</span>{% endif %}
+{% endfor %}
+</div></details>
+{% endif %}
+{% endblock %}

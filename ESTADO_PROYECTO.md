@@ -1,7 +1,9 @@
 # Estado actual del proyecto - organizando-fotos
 
-> **Actualizado:** 18 de diciembre de 2026
-> **Rama actual:** `feature/multimedia-folder-inventory`
+> **Actualizado** el 29 de diciembre de 2026 · Primera versión estable `v1.0.0`.
+> **Ramas** · `main` para la versión estable y `develop` para los cambios posteriores.
+
+El alcance publicado se resume en [CHANGELOG.md](CHANGELOG.md). Las entradas siguientes conservan la evolución técnica del proyecto y las propuestas de etapas anteriores. El procedimiento actual está en la [guía de usuario](GUIA_USUARIO.md).
 
 ### Papelera de fotos duplicadas · 18 de diciembre de 2026
 
@@ -674,3 +676,269 @@ Antes de publicar estos cambios conviene ejecutar la aplicación y validar:
 - Rama: `feature/multimedia-folder-inventory`
 - Inicio local: `python run.py`
 - Documentación adicional: `README.md`, `GUIA_USUARIO.md`, `CAMBIOS_SCANNER.md`, `RESUMEN_OPTIMIZACIONES.md` y `deploy/README.md`
+
+## Catálogo de pilotos de competición
+
+El arranque añade racing_rider, racing_event, racing_entry y racing_rider_photo.
+El dorsal, equipo y fabricante corresponden a la participación en un evento y categoría.
+Las identificaciones se conservan por SHA-256, incluso al regenerar el inventario.
+La confianza es opcional (0 a 1). Solo las confirmadas aparecen en confirmed_photos(rider_id).
+En Fotos → Catálogo de competición (/photos/competition/) se pueden proponer
+identificaciones manuales mediante la ruta de una imagen inventariada con SHA-256.
+Las fichas y galerías se filtran por piloto y temporada. Cada identificación
+muestra una sola copia. Las decisiones se pueden devolver a revisión.
+Pruebas con Flask y SQLite temporal en tests/test_racing_page.py y tests/test_racing_catalog.py.
+Hallazgos de competición (/photos/competition/findings/) reúne fichas de pilotos y
+observaciones de racing_finding. El Dot usa app.models.racing_finding.record_finding
+con SHA-256 verificado, indicios y campos opcionales por sujeto. El llamante confirma
+la transacción y comprueba la escritura antes de marcar progreso. Una repetición de
+los mismos datos conserva la revisión previa. El archivo auxiliar solo guarda progreso.
+Migración aditiva aplicada y consulta verificada en modo lectura con 43 fichas.
+Queda comprobar la primera escritura autónoma del Dot en la nueva tabla.
+
+En competición, Ampliar abre la foto completa en otra pestaña. Los RAW se revelan en memoria mediante el explorador. Las galerías conservan miniaturas ligeras.
+
+## Canon CRW
+
+El arranque registra .crw como imagen. Para clasificar los archivos ya descubiertos,
+actualizar el descubrimiento y calcular los SHA pendientes sin forzar recálculo.
+Visor, miniaturas y firmas visuales comparten RAW_EXTENSIONS. Galería antigua y
+diagnóstico de ExifTool admiten CRW. Validado con Canon EOS 10D y 7 pruebas de galería.
+Se excluyen las tablas internas de competición del registro de tablas dinámicas
+para evitar errores al arrancar con claves primarias compuestas.
+
+## Análisis local de competición
+
+Fotos → Catálogo de competición → Análisis automático. Con el servidor de Flask
+abierto, el supervisor inicia el primer lote al arrancar y procesa hasta 150 fotos
+cada 60 minutos. Tamaño e intervalo se guardan desde el panel. Una pausa se aplica
+al concluir la foto en curso. Tras un cierre durante un lote hay que pulsar
+Reanudar. Las fotos ya registradas no se repiten. No se solapan lotes.
+
+El inventario aporta rutas de Carreras e imágenes con SHA-256. Se alternan
+temporadas de Fórmula 1, Mundial de motociclismo y WorldSBK. Las carpetas son
+candidatas, por lo que puede haber otras pruebas en eventos mixtos. La lectura
+local (rapidocr-onnxruntime y OpenCV) contrasta dorsal y texto con inscripciones
+de la carpeta o busca coincidencias geométricas con fotos confirmadas de un solo
+piloto. Solo propone pilotos del catálogo. Los hallazgos sin identificar requieren
+revisión. No hay reconocimiento facial ni envío de imágenes a servicios externos.
+
+El registro data/dot_carreras.sqlite conserva dot_progress y añade programación,
+historial y reintentos. Los errores se reintentan tras una hora. Los resultados
+quedan pendientes en multimedia.db. El antiguo Dot de Codex está pausado.
+Verificados 10 tests del catálogo y dos lotes reales de prueba (5 CR2) sobre
+SQLite temporal. No se ha ejecutado un lote completo en producción.
+
+El catálogo distingue pilotos pendientes y otros hallazgos pendientes. Actualiza los
+contadores cada 15 segundos con la pestaña visible. Las propuestas recientes aparecen
+primero. Se consultan las imágenes solo para la página visible. En Hallazgos se puede
+filtrar por tipo de registro.
+
+## Clasificaciones públicas en el análisis de competición
+
+El proceso automático consulta resultados por fecha de captura y temporada. Conserva en racing_classification la prueba, categoría, fechas, URL, participantes y fecha de descarga. Usa los resultados de Formula 1 y MotoGP (incluidas las clases menores) y los PDF de WorldSBK Catalunya mediante pypdf. Las fotos y los textos del OCR permanecen en el equipo.
+
+El dorsal necesita otra pista visual y un candidato único. Solo se generan propuestas pendientes. Si falta la fecha, la prueba es un test o falla la descarga, se mantiene el análisis local. No se reprocesa el historial automáticamente. Se verificaron 12 clasificaciones y 302 participaciones de 2011 y 2021–2024. Las pruebas del programador usan SQLite temporal.
+
+## Revisión múltiple y fuentes sin conexión
+
+En Pilotos pendientes se selecciona por SHA-256 e inscripción, hasta 24 tarjetas de la página. Solo se confirman las pendientes dentro de los filtros. En Hallazgos se permite completar o editar el piloto y guardar con o sin confirmación. Se conserva la huella del hallazgo original para evitar duplicados al repetir el análisis. Escribir un nombre no inventa una inscripción.
+
+La tabla racing_document guarda por URL los bytes del PDF, JSON o HTML usado en la clasificación. La página Clasificaciones y documentos consulta SQLite sin descargar de nuevo. Los HTML se entregan como descarga y la tabla se presenta con los datos del catálogo. Se verificaron 77 clasificaciones y 80 documentos, incluidos dos PDF oficiales de MotoGP en sustitución de enlaces de Motorpoint con respuesta 403. Las copias históricas corresponden a la recuperación actual.
+
+## Calidad fotográfica
+
+Fotos → Calidad fotográfica. Servicios y modelos en app/services/photo_quality.py, rutas en app/routes/photo_quality.py y vista photos/quality.html. Tablas photo_quality (por SHA-256, nota manual independiente) y photo_quality_plan. Arranque desde Flask y bloqueo de proceso exclusivo. Programación independiente del catálogo de competición, inicialmente desactivada. Incluye lotes únicos, pausa, intervalo configurable y reintento de errores. Solo imágenes indexadas con SHA-256 válido. El modo automático usa la raíz Carreras para competición y general en el resto. No se modifican originales.
+
+La puntuación orientativa combina detalle por zonas, altas luces y sombras, rango de luminancia, ruido estimado y resolución. En competición prioriza el centro. Las alertas de movimiento y encuadre son heurísticas, sin detección semántica. Las posibles ráfagas usan carpeta, cámara, fecha de captura (±3 s) y similitud visual. El filtro por piloto usa identificaciones confirmadas. La nota manual prima y se borra dejando el campo vacío.
+
+Prueba autorizada con 100 contenidos distintos de Carreras de 2006, 2011, 2021, 2022 y 2023 (40 JPG, 40 CR2 y 20 CRW). Se midió el JPEG integrado en los 60 RAW. Se ajustó la escala para reducir saturación de notas altas. Media 82,94. Excelente 27, muy buena 57, aceptable 12, revisar 4. Prueba local con esperas por bloqueo SQLite y sustitución de tres intentos fallidos por las siguientes fotos de la serie. Programación desactivada al terminar.
+
+## Conflictos de fechas en Carreras
+
+Catálogo, análisis y hallazgos enlazan a /photos/competition/date-conflicts/. La vista contrasta el año de la carpeta de temporada con metadatos integrados y añade alertas date_conflict del Dot por ruta y SHA. Incluye contador global, filtros por carpeta y por alerta del Dot, fuente de fecha y ampliación del original de la ruta concreta. Caché de dos minutos con actualización manual. Avisos orientativos, sin cambios de ubicación ni en las revisiones. Verificación inicial de solo lectura con 558 fotos, incluidas las 5 alertas del Dot. Pruebas de competición 17/17.
+
+## Acceso al Catálogo Racing
+
+La portada incluye una tarjeta destacada bajo el Explorador multimedia. Abre el catálogo de competición existente desde racing.catalog y conserva los accesos del menú Fotos.
+
+## Catálogo Racing · Sin identificar
+
+La ruta /photos/competition/unidentified/ cruza dot_progress con la ruta y el SHA-256 del inventario y excluye las fotos que ya tengan fichas o hallazgos. Permite ampliar originales, filtrar por temporada, categoría y nota y seleccionar hasta 24 fotografías por página. La asignación manual confirma una inscripción existente o nueva en una sola transacción y exige temporada y categoría compatibles. Las revisiones continúan disponibles en Fotografías. La opción Sin piloto retira las tomas de la lista.
+
+El estado reanalysis da prioridad en el próximo lote sin cambiar la programación ni duplicar el contador de fotos procesadas. Las fotos en cola conservan su indicación hasta que termine el análisis. Se reutilizan las tablas existentes. Se verificaron 719 fotos en la galería real y 20 pruebas de competición en bases temporales.
+
+## Segunda lectura mejorada del Dot
+
+racing_clues.py incorpora ampliación, contraste local, rotación, segmentación por colores y lectura de pares de cifras con comprobación en variantes. racing_vision.py exige indicios complementarios y compara ráfagas próximas y referencias confirmadas de otras carpetas de la misma temporada y prueba. Las lecturas de ráfaga no se propagan en cadena. racing_results.py omite participantes incompletos y usa PDF oficiales si no hay suficientes dorsales válidos. Se recuperaron seis clasificaciones históricas de 2002 y 2003. Las filas que no se pueden interpretar quedan fuera.
+
+Lote 8 frente al 6, mismos 150 SHA-256. Se verificaron 7 propuestas pendientes (6 pilotos), 20 hallazgos y 123 sin identificar, sin errores. La prueba se realizó por etapas con OCR local previo, por lo que la duración registrada del lote no representa el tiempo completo. Se revisaron recortes para calibrar el método con la propia muestra. No es una validación independiente. 22 pruebas de competición superadas.
+
+## Guía de competiciones y carpetas
+
+El botón de la cabecera de Racing abre /photos/competition/scope/ en una ventana de diálogo. El documento HTML consulta solo el inventario cuando se abre y reutiliza las reglas scope y exact_indexed_condition del Dot. Muestra las rutas y recuentos por competición con filtros por temporada y texto. Verificación inicial de solo lectura con 125 carpetas y 37.871 contenidos distintos. No altera la programación.
+
+## Selección manual de rutas y categorías en Racing
+
+El formulario carga las carpetas con imágenes indexadas al desplegarse, permite buscar por ruta y consulta solo las fotos elegibles de la carpeta elegida. Categoría reúne pruebas, clasificaciones, hallazgos y etiquetas del inventario. Todas contrasta temporada, piloto, dorsal, prueba, circuito y carpeta. Una coincidencia ambigua exige elegir la categoría y nunca genera varias propuestas. Se conserva Otra categoría para altas. Verificación de lectura con 2.790 carpetas y prueba del formulario en SQLite temporal, 8 pruebas de página superadas.
+
+## Racing · Análisis recursivo por carpeta
+
+Con «Todas», elegir la ruta inicia el análisis de las imágenes indexadas con SHA-256 de la carpeta y sus descendientes, incluso si ya se analizaron. Elegir primero una categoría concreta mantiene la propuesta manual. Abrir o recargar el formulario no encola trabajos. El progreso aparece en el propio panel.
+
+La tabla racing_folder_jobs en dot_carreras.sqlite conserva el avance por ID hasta el máximo inicial. Los trabajos tienen prioridad al terminar el lote activo y usan lotes consecutivos del tamaño configurado. Respetan la pausa global y el bloqueo del programador. Fuera del ámbito habitual se usa OCR local y referencias de la propia carpeta. La programación ordinaria conserva sus filtros. Se verificaron 24 pruebas de Racing en bases temporales y la selección con JavaScript simulado. Tabla real creada vacía con autorización, sin lanzar análisis de prueba en el inventario real.
+
+## Racing · Orden y progreso por subcarpeta
+
+En «Todas», seleccionar el orden antes de elegir la ruta. Por defecto se agotan las fotos directas de cada carpeta por nombre antes de pasar a la siguiente ruta alfabética, incluso al cambiar de lote. También se puede elegir fecha de captura ascendente o descendente (EXIF sin fecha al final), campeonato o ID de inventario. La programación general conserva su rotación.
+
+La pantalla /photos/competition/folder-progress/ muestra cada trabajo, su avance por carpeta, pilotos distintos con propuestas pendientes o confirmadas, propuestas nuevas, hallazgos y errores. Se actualiza cada 10 segundos. Al iniciar el primer lote con la nueva versión se conserva el cursor anterior como fotos ya procesadas, sin atribuir totales históricos a subcarpetas. Ampliación autorizada en dot_carreras.sqlite comprobada sin interrumpir el lote activo. El servidor requiere reinicio entre lotes para cargar los cambios.
+
+## Racing · Búsqueda exhaustiva de dorsales
+
+En los hallazgos pendientes, la consulta cruza fecha de captura, categoría y dorsal con las clasificaciones, sin enviar fotos. En F1 contrasta también los tres entrenamientos y la clasificación del fin de semana. Archiva los documentos en racing_document. Muestra conflictos de marca y alternativas. Elegir un nombre solo rellena el formulario. Guardar actualiza nombre y dorsal del hallazgo. La prueba temporal con tres fotos del GP de España de 2011 distinguió los dorsales 11 y 12 del conflicto entre Renault y el 8.
+
+## Racing · Documentación oficial
+
+La página /photos/competition/documents/ mantiene las tablas HTML locales y los originales de racing_document. racing_edition almacena las copias PDF de consulta y sus filas. Se relacionan fotos confirmadas y pendientes por piloto, temporada, categoría, prueba, circuito y dorsal. El arranque completa copias locales ausentes. Las nuevas clasificaciones F1 también consultan libres, clasificación y parrilla. Se requiere ReportLab 4.2.5.
+
+Ampliación autorizada y verificada. Se conservaron los 88 originales anteriores, se incorporaron 88 sesiones de F1 y se verificaron 173 PDF con 4062 participaciones. Sin tabla válida de Libres 3 en 2002 y 2003. En las diez clasificaciones extraídas de originales PDF se consultan posiciones y tiempos en el original cuando faltan en la tabla. El servidor activo requiere reinicio entre lotes.
+
+## Racing · Fórmula 2, Fórmula 3 y ELMS
+
+El programador distingue los tres grupos y sus rutas bajo Temporada AAAA. El alcance documental inicial es Barcelona. F2 y F3 usan resultados finales de la carrera principal publicados en las páginas FIA de ambos campeonatos. ELMS usa la fuente secundaria Racing Sports Cars para las 4 Horas de Barcelona. Cada dorsal de resistencia genera un hallazgo de equipo y tripulación sin atribuir el volante a una persona. No se asigna la F3 moderna a carpetas mixtas como la de 2004.
+
+Validación en SQLite temporal con las páginas reales de F2 y F3 de 2026 y ELMS 2023 y 2024. Cuatro originales HTML y cuatro PDF. La cobertura de otras temporadas depende de la disponibilidad de tablas compatibles.
+
+## Racing · Hallazgos, sugerencias y EXIF
+
+El campo de piloto ofrece hasta ocho coincidencias por nombre y apellido, sin distinguir acentos ni mayúsculas. Prioriza fichas, hallazgos sin rechazar y clasificaciones individuales. Admite entrada libre. El enlace Datos EXIF abre en otra pestaña la ficha de metadatos de la copia indexada con verificación de ID y SHA-256. Si no existen datos se indica que falta la extracción. No se leen archivos originales ni se modifica el inventario.
+
+## Racing · Extracción individual de EXIF
+
+En Datos EXIF se puede solicitar la extracción de una foto indexada con ExifTool cuando falten metadatos o haya que reintentar o actualizar una lectura. El POST valida el token, la ruta, el SHA-256, la versión y los bloqueos del inventario. Guarda el resultado en multimedia_metadata y vuelve a la ficha. Las pruebas utilizan fotos y bases temporales.
+
+## Racing · Selección documental en Sin identificar
+
+Asignar piloto agrupa participantes de las clasificaciones y sesiones almacenadas por categoría y prueba. Se filtra por temporada, categoría y fecha de captura disponible para todas las fotos seleccionadas. Sin fecha se advierte que hay que verificar la prueba. Se puede buscar por dorsal, nombre, marca y equipo, abrir las fuentes y revisar los ocho campos antes de confirmar. ELMS conserva el nombre en blanco para distinguir al piloto al volante. Siguen disponibles la entrada manual y las inscripciones previas. Pruebas temporales de asignación y lectura de la página de 2011 sin cambios en el inventario.
+
+## Racing · Reasignación de propuestas pendientes
+
+Cada tarjeta permite reasignar una foto. La barra permite reasignar una selección compatible al mismo piloto. El formulario compartido con Sin identificar admite documentación, inscripción existente o datos manuales. La transacción pasa las propuestas anteriores a rechazadas y confirma las elegidas. Una revisión simultánea, un conflicto o varias propuestas para la misma foto cancelan el cambio completo. Pruebas sobre bases temporales y comprobación de la vista real en modo de lectura.
+
+## Racing · Reasignación desde Rechazadas
+
+Las tarjetas y la selección múltiple reutilizan el selector documental de Pendientes. La inscripción original permanece rechazada y la nueva queda confirmada. Se mantiene Volver a revisar para recuperar la propuesta anterior. Seis pruebas temporales superadas y verificación de la pantalla en modo de lectura.
+
+## Racing · Reasignación desde Hallazgos de competición
+
+Las tarjetas de hallazgos y fichas de piloto permiten reasignar una foto o varias con el selector documental compartido, inscripciones existentes y entrada manual. La confirmación conserva el registro anterior como rechazado con su evidencia y confirma al nuevo piloto en Fotografías. Una selección incompatible se revierte completa. Ocho pruebas temporales superadas. Vista comprobada con inventario de solo lectura y clasificación F1 de 2011.
+
+## Racing · Omitir subcarpetas
+
+La tabla racing_omitted_folders de dot_carreras.sqlite conserva exclusiones por ruta exacta. La última columna de Progreso por subcarpeta y el apartado Carpetas omitidas de Análisis automático permiten modificarlas. El Dot filtra tanto la programación general como los planes de carpeta y vuelve a comprobar la ruta antes de cada foto. La imagen en curso puede terminar. Las fotos omitidas permanecen pendientes. Si solo quedan rutas omitidas se libera la cola y al desmarcar se recupera el trabajo sin quitar la pausa global. Cinco pruebas temporales superadas y tabla real creada vacía con autorización. No se interrumpió el lote activo.
+
+## Racing · Reasignación desde Fotografías
+
+Se habilita el selector compartido en la galería general y la de cada piloto. La propuesta anterior queda rechazada y la nueva confirmada sin modificar el resto de fotos. Se conserva Volver a revisar. Pruebas temporales y comprobación en modo de lectura de las seis tarjetas de Aleix Espargaro.
+
+## Racing · Análisis exhaustivo de dorsales
+
+El botón Analizar dorsal permite revisar recortes del original, contraste, perspectiva, indicios de ráfaga y referencias con las clasificaciones. Es una consulta bajo demanda. El programador mantiene el modo normal. Reiniciar la aplicación al acabar los trabajos para cargar los cambios.
+
+Prueba local aislada con semilla 51234, clasificaciones almacenadas y fotos de muestra excluidas como referencias. En 100 confirmadas, lecturas únicas correctas 33/45 frente a 33/40 y pilotos correctos 58/64 frente a 57/57. El filtro de compañeros de F1 se ajustó sobre esta misma muestra. Validar en otra antes de generalizar. En 100 sin identificar hubo 24 frente a 13 fotos con lecturas y 1 frente a 2 propuestas de piloto sin verificar. La comprobación adicional de ráfaga no aportó dorsales. Sin cambios en revisiones reales. Ocho pruebas automatizadas superadas.
+
+## Racing · Detector experimental de dorsales
+
+El análisis exhaustivo manual incorpora racing_numbers.py y sus pesos racing_numbers.txt. Entrenamiento local mediante scripts/train_racing_numbers.py con 10.500 ejemplos sintéticos de cifras y distractores. Modelo lineal de gradientes a siete escalas y doble lectura OCR de zonas reencuadradas. Sin cambios en la programación automática.
+
+Comparativa aislada con los mismos 200 SHA-256, reutilizando OCR anterior y referencias. El detector corroboró el 3 en img_2393.cr2. Ningún acierto adicional. En 100 confirmadas se mantienen 33 de 40 lecturas únicas correctas y 57 pilotos correctos de 57 propuestos. En 100 sin identificar permanecen dos propuestas sin verificar. Coste adicional medio de 1,50 s por foto en la prueba concurrente. Sin anotaciones de posición no se puede medir la precisión espacial. Ocho pruebas y consulta local de img_2393.cr2 correctas.
+
+## Racing · Hallazgos agrupados y previsión automática
+
+Hallazgos ordenados antes de paginar por temporada descendente, categoría, prueba, piloto, dorsal numérico, equipo, marca y detalles. Análisis automático muestra la previsión por subcarpeta con la selección del programador en modo de consulta. Omitir usa la lista persistente existente para rutas exactas incluso sin plan manual. Actualizar recalcula la previsión. No requiere migraciones. Verificadas siete pruebas, orden de temporadas y dorsales y consulta de inventario en solo lectura.
+
+## Racing · Ruta actual y filtros automáticos
+
+El lote guarda la ruta en current_file. El estado separa carpeta y archivo y muestra las rutas restantes del proceso en memoria. Filtros de inclusión y exclusión por fragmentos de ruta en dot_carreras.folders.json junto al planificador, escritos solo al guardar. Las exclusiones tienen prioridad y se comprueban entre fotos automáticas. Los pedidos manuales conservan las omisiones por ruta exacta. La previsión desglosa las rutas descartadas del inventario indexado con hash. Diez pruebas superadas y verificación real en solo lectura. Reiniciar después del lote para cargar la versión.
+
+## Racing · Auditoría de cobertura
+
+Accesible desde catálogo y análisis automático. Cuenta contenidos por SHA-256, muestra causas de descarte, intentos, errores históricos por trabajo y confirmaciones, y exporta CSV. Las acciones crean planes por carpeta exacta sobre la cola existente. Reanudar conserva la selección pendiente y recalcula la automática. No hay manifiesto histórico del lote automático 7. Consulta real sin escritura al completar el lote 62. Trabajo 2 con 227 errores de ubicación no autorizada y ningún resultado registrado. Sin migración, cambio de permisos ni ejecución real.
+
+## Racing · Verificación local del dorsal
+
+La ráfaga solo aporta contexto en revisión. La similitud exige un dorsal coincidente en la foto y las propuestas pendientes anteriores basadas en referencias o ráfagas muestran un aviso. Ocho pruebas superadas. Con OCR de img_6948.jpg e img_1603.cr2 y persistencia temporal se obtuvieron dos hallazgos sin piloto. Sin cambios en revisiones reales ni medición global de precisión.
+
+## Racing · Sin identificar por lote y carpeta
+
+Se incluyen imágenes de Carreras sin categoría reconocida, con filtros por lote y ruta exacta o recursiva. Reanálisis fuera de categoría solo bajo petición y respetando omisiones y filtros. Tabla racing_run_results creada con autorización en dot_carreras.sqlite. Los nuevos lotes registran resultados por foto y porcentaje con piloto sobre analizadas sin error. Los anteriores se muestran sin desglose. Verificación en lectura con 20.267 fotos visibles, incluidas 1.294 sin categoría. Nueve pruebas y validación de scripts de ambas pantallas. Aplicar tras reiniciar sin interrumpir el lote activo.
+
+## Racing · Reanálisis de rutas fuera de la previsión
+
+La tabla incorpora recuentos, selección individual y masiva y cinco criterios. La vista previa se recalcula al confirmar y usa la cola persistente por carpeta exacta, sin migración. Cada contenido se incluye una sola vez en la selección. Las omisiones se respetan y las selecciones manuales pueden incluir categorías o palabras excluidas de la programación automática. Verificación en lectura con 412 carpetas, pruebas con base temporal y sin lanzar lotes reales.
+
+## Racing · Sincronización de hallazgos y pilotos
+
+Estados derivados por SHA-256, temporada, categoría, nombre y dorsales compatibles. No se sobrescriben revisiones ni evidencias. Al rechazar la última propuesta compatible se recupera el pendiente. Los dorsales adicionales siguen visibles y se pueden filtrar y reanalizar. Verificación de solo lectura con 7 resueltos, 0 vinculados solo a propuestas pendientes y 88 indicios adicionales. Ocho pruebas superadas. Sin migración.
+
+## Racing · Catalogar, Estadísticas y Ver
+
+Menú global y accesos en portada. Catalogar conserva los lotes. Galería de fotos confirmadas y estadísticas de contenido único con filtros combinables de temporada, competición, piloto y equipo. Sin migración. Tres pruebas y lectura del catálogo real verificadas. Resúmenes de sesiones pendientes para otra fase.
+
+## Racing · Ver · Sesiones por categoría
+
+Resumen por prueba con resultados locales de cada piloto, tiempos, posiciones, PDF, originales y enlaces al catálogo por piloto y evento. Las fotos corresponden a toda la prueba. Se verificaron F1, MotoGP y ELMS en lectura y dos pruebas automatizadas sin migraciones.
+
+## Racing · MotoE en Catalunya
+
+Importados 23 PDF oficiales con resultados por sesión en 2021, 2023, 2024 y 2025. En 2022 la API no devolvió sesiones. Los eventos usan la primera carrera como referencia de dorsales y conservan ambas carreras cuando existen. Ruta MotoE reconocida con 29 imágenes indexadas de 2023. Verificadas las 23 descargas locales, las consultas sin red y tres pruebas. Sin reanálisis de fotos.
+
+## Racing · Estado de catalogación
+
+Vista por carpeta exacta con filtros, exportación de la vista CSV y selección múltiple con confirmación. Reutiliza la auditoría y la cola. Por defecto solo sin intento. En lectura a fecha de prueba coinciden 426 filas en pantalla y exportación. Cinco pruebas automatizadas y comprobación de sintaxis JavaScript superadas. Sin migración ni ejecución multimedia real.
+
+
+## Organizar fotografias en Racing y Explorador multimedia
+
+Galeria con filtros, seleccion multiple, previsualizacion de movimientos, subcarpetas y reanalisis opcional. Se conservan ID y SHA-256 y se actualizan rutas del inventario y Dot. Solo dentro de una misma raiz y volumen, sin sobrescribir ni separar XMP. Diario photo_move_log creado con autorizacion, recuperacion y deshacer. Ocho pruebas temporales correctas y consulta de MotoE en modo lectura con 29 fotos. Sin movimientos reales.
+
+## Dot de motociclismo · Catalunya 2004
+
+Lectura localizada con detector HOG, regiones por bordes y color, normalización de patrocinadores y biblioteca en memoria a partir de confirmaciones por temporada, categoría, dorsal, piloto y equipo. El lote 164 y reintento 165 cubrieron los mismos 318 contenidos del 163. Pasan de 30 a 36 fotos propuestas (12 MotoGP y 24 de 250 cc), 10 nuevas y 4 no repetidas, 40 pendientes conservadas. Sin propuestas por similitud. Sufijo Team normalizado y verificado por separado tras iniciar el 164. Programación pausada.
+
+## Entrenamiento local de dorsales
+
+Racing > Fotografías > Marcar dorsal y Entrenamiento de dorsales. Marcas normalizadas por SHA y participación, versiones y selector en data/racing_training. Detector HOG complementario 20261228-112023-df1dd2 entrenado con 41 recortes revisados y 533 ejemplos, excluidos los 318 contenidos del lote 163. Lote 166 completado en 3801 s, cero errores. 40 propuestas frente a 36 del 164/165. Cuatro nuevas de 250 cc. Sin mejora en MotoGP. CSV en data/comparativa_catalunya_2004_modelo_166.csv.
+
+## Documentación de Barcelona por temporada de F1
+
+Comprobación independiente al inicio y cada 30 minutos sobre imágenes indexadas con año en la ruta. Cobertura visible en Documentación oficial. 38 pruebas de GP2, GP3, F2 y F3 en 2005–2026, 42 HTML y 115 sesiones con PDF. Históricos de Wikipedia contrastados por sesión, GP3 2011 cronometrada con datos de Autosport, 2026 desde FIA y campeonatos. Sin F2 en 2021. Se conserva la programación de fotos. Cuatro pruebas focalizadas superadas.
+
+## Reanálisis manual F1 y categorías de apoyo
+
+El Dot cruza la fecha de F1 con GP2, GP3, Fórmula 2 y Fórmula 3 de Barcelona según temporada. Dorsales ambiguos requieren indicios adicionales. Trabajo 8 preparado en pausa con 8820 contenidos únicos en 53 carpetas. Inicio específico en Análisis automático, sin habilitar la programación ni consumir trabajos ordinarios. Pruebas focalizadas de identificación y control manual, más validación de las dos pantallas. No se lanzó el lote real.
+
+### Duplicados exactos · 28/12/2026
+Borrado definitivo local en Windows de candidatas de todas las páginas filtradas. Dos avisos, rutas, acceso a carpeta única y escritura de «eliminar». Verifica ambas copias por SHA-256, protege la conservada y retira la candidata del inventario activo como missing. Conserva el historial. Si falla una copia se detiene el lote y se informa de las bajas completadas. Sin migraciones.
+
+### Explorador multimedia · Actualizar inventario
+El botón permite elegir la raíz registrada, con la ubicación actual preseleccionada. Se aplica el alcance de subcarpetas de Inventario y se ofrece SHA-256 opcional. Se consulta el progreso en segundo plano y se recupera el seguimiento en la misma pestaña. Tras finalizar se reconstruye el árbol y se intenta restaurar la ruta o su antecesora disponible. Sin cambios de esquema. Pruebas con carpetas temporales para altas, cambios de ruta y desconexión de unidad.
+
+### Análisis de Archivos Multimedia · Ayuda y actividad
+Los modos y acciones de los resúmenes muestran ayuda al pasar el ratón o enfocar. Actualizar consulta solo los indicadores de la fila en el inventario existente. Comparar contrasta el disco con la carpeta inventariada y muestra contadores y ejemplos sin escribir. Eliminar usa la confirmación y la operación de eliminación del resumen del modo ampliado. Sin migraciones.
+
+### Menú · Calidad fotográfica
+Acceso desde Utilidades en lugar del desplegable Fotos. Se mantiene la ruta /photos/quality/ y se añade el enlace de vuelta a Utilidades.
+
+### Menú · Catálogo de competición
+Se retira el acceso de Fotos. En Racing y en la portada se renombra Catalogar a Catálogo de competición, manteniendo racing.catalog.
+
+### Mantenimiento · Copia manual
+La copia manual usa SQLite con progreso por páginas y un archivo temporal en el destino. El 100 % se muestra tras contar los registros y publicar la copia. Se mantiene el formulario sin JavaScript. No cambia la copia automática de importaciones.
+
+### Inicio · Inventario multimedia
+Primera tarjeta destacada y enlace directo entre Inicio y Fotos. Se retiran los accesos del desplegable y del Centro de Fotos. Se conserva la ruta /photos/inventory.
+
+### Validación de v1.0.0
+En Windows con Python 3.12 se ejecutaron 314 pruebas. Se adaptaron siete pruebas al panel actual, a los manifiestos de archivos, a los bloqueos del proceso SHA, a las tablas de metadatos y a la validación de SQLite. Las siete pasaron al repetirlas. Las dependencias web declaradas se alinearon con el entorno probado.

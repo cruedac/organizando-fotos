@@ -46,6 +46,42 @@
     background: #d7f6ff;
 }
 
+.home-inventory {
+    background: radial-gradient(circle at 85% 50%, #087451, transparent 40%),
+                linear-gradient(115deg, #123442, #105849);
+}
+
+.home-inventory .home-folder {
+    color: #b6ffe0;
+    transform: none;
+}
+
+.home-inventory:hover {
+    border-color: #83e7b9;
+}
+
+.home-inventory:hover .home-action {
+    background: #d7ffec;
+}
+
+.home-racing {
+    background: radial-gradient(circle at 85% 50%, #a63813, transparent 40%),
+                linear-gradient(115deg, #132740, #482331);
+}
+
+.home-racing .home-folder {
+    color: #ffcfad;
+    transform: none;
+}
+
+.home-racing:hover {
+    border-color: #ffab78;
+}
+
+.home-racing:hover .home-action {
+    background: #ffe4d2;
+}
+
 .home-module {
     padding: 1.25rem;
     background: var(--app-surface);

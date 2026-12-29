@@ -892,34 +892,22 @@ def delete_table_record(table_name: str, record_id: str):
 
 @bp.route('/backup', methods=['POST'])
 def backup_database():
-    """Realiza una copia de la base de datos en la ruta indicada por el usuario."""
-    target_path = request.form.get('target_path')
-    if not target_path:
-        flash('Debe especificar una ruta de destino para el backup.', 'error')
-        return redirect(url_for('maintenance.index'))
+    from app.services.manual_backup import backup_events
 
-    engine = db.engine
-    db_uri = engine.url.database
-    db_path = Path(db_uri)
-    if not db_path.exists():
-        flash('La base de datos origen no existe.', 'error')
-        return redirect(url_for('maintenance.index'))
-
-    target = Path(target_path)
-    try:
-        target.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(db_path, target)
-        info = _get_database_info()
-        total_records = sum(table['count'] for table in info['tables'])
-        summary = (
-            f'Copia completada de "{escape(info["db_name"])}" ({escape(info["db_size_human"])}) '
-            f'con {info["table_count"]} tablas y {total_records} registros.'
+    target = request.form.get('target_path', '').strip()
+    events = (backup_events(Path(db.engine.url.database), Path(target)) if target else
+              [dict(error='Especifica la ruta de destino de la copia.')])
+    if request.headers.get('Accept') == 'application/x-ndjson':
+        return current_app.response_class(
+            (json.dumps(event) + '\n' for event in events),
+            mimetype='application/x-ndjson',
+            headers={'Cache-Control': 'no-store', 'X-Accel-Buffering': 'no'},
         )
-        escaped_target = escape(str(target))
-        flash(Markup(f'{summary} Archivo generado: <code>{escaped_target}</code>.'), 'success')
-    except Exception as exc:
-        flash(f'No se pudo crear el backup: {exc}', 'error')
-
+    for event in events:
+        if 'error' in event:
+            flash(escape(event['error']), 'error')
+        elif event.get('done'):
+            flash(escape(event['message']), 'success')
     return redirect(url_for('maintenance.index'))
 
 

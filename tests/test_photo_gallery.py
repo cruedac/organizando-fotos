@@ -79,6 +79,16 @@ class PhotoGalleryTestCase(unittest.TestCase):
                 handler.close()
         self.temp_dir.cleanup()
 
+    def test_scan_summary_actions(self):
+        response = self.client.get('/photos/scan-summary')
+        self.assertEqual(response.status_code, 200)
+        page = response.get_data(as_text=True)
+        self.assertIn('data-changes="/photos/api/explorer/folders/0/changes"', page)
+        self.assertIn('data-refresh', page)
+        self.assertIn('data-compare', page)
+        self.assertIn(f'data-url="/photos/api/scan-summary/{self.summary_id}"', page)
+        self.assertIn('js/scan_summary_actions.js', page)
+
     def test_legacy_scanner_url_redirects_to_content_analysis(self):
         response = self.client.get('/photos/scanner')
 
@@ -145,15 +155,29 @@ class PhotoGalleryTestCase(unittest.TestCase):
         self.assertIn(b'loading="lazy"', gallery.data)
 
     def test_cr2_gallery_uses_embedded_jpeg_thumbnail(self):
+        self._check_raw_thumbnail('raw-photo.cr2')
+
+    def test_crw_gallery_and_inventory(self):
+        from app.services import multimedia_folder_discovery, multimedia_indexer
+        from config import RAW_EXTENSIONS
+
+        self.assertIn('.crw', RAW_EXTENSIONS)
+        with self.app.app_context():
+            self.assertEqual(multimedia_folder_discovery._media_extensions()['.crw'], 'image')
+            self.assertEqual(multimedia_indexer._media_extensions()['.crw'], 'image')
+        (self.root / 'canon.CRW').write_bytes(b'test RAW file')
+        self._check_raw_thumbnail('canon.CRW')
+
+    def _check_raw_thumbnail(self, filename):
         gallery = self.client.get(
             '/photos/scan-summary/{}/detail/{}/files'.format(
                 self.summary_id, self.root_scan_id
             )
         )
-        self.assertIn(b'raw-photo.cr2', gallery.data)
+        self.assertIn(filename.encode(), gallery.data)
         self.assertIn(
-            ('/photos/scan-summary/{}/detail/{}/thumbnail/raw-photo.cr2'.format(
-                self.summary_id, self.root_scan_id
+            ('/photos/scan-summary/{}/detail/{}/thumbnail/{}'.format(
+                self.summary_id, self.root_scan_id, filename
             )).encode(),
             gallery.data
         )
@@ -169,8 +193,8 @@ class PhotoGalleryTestCase(unittest.TestCase):
 
         with patch('app.routes.photos.rawpy.imread', return_value=raw_image):
             thumbnail = self.client.get(
-                '/photos/scan-summary/{}/detail/{}/thumbnail/raw-photo.cr2'.format(
-                    self.summary_id, self.root_scan_id
+                '/photos/scan-summary/{}/detail/{}/thumbnail/{}'.format(
+                    self.summary_id, self.root_scan_id, filename
                 )
             )
 

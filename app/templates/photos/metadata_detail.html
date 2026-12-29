@@ -12,7 +12,22 @@
 <div class="container py-3">
     <a class="btn btn-sm btn-outline-secondary mb-3" href="{{ url_for('photos.inventory_dashboard') }}#metadataPanel">Volver al inventario</a>
     <h1 class="h3 text-break">{{ file.filename }}</h1>
+    {% if racing_exif %}
+    <p class="text-muted text-break">Datos EXIF · {{ file.path }}</p>
+    {% for kind, message in get_flashed_messages(with_categories=true, category_filter=['exif_success','exif_warning']) %}
+    <div role="status" class="alert alert-{{kind[5:]}}">{{message}}</div>
+    {% endfor %}
+    {% if state != 'current' %}
+    <form method="post" class="mb-3" onsubmit="this.querySelector('button').disabled=true;this.querySelector('button').textContent='Extrayendo EXIF…'">
+      <input type="hidden" name="token" value="{{exif_token}}">
+      <button class="btn btn-primary" type="submit">{{'Extraer y guardar EXIF' if state=='pending' else 'Volver a extraer EXIF'}}</button>
+      <small class="d-block mt-2">Se leerá solo esta fotografía. El archivo original se conservará intacto.</small>
+    </form>
+    {% endif %}
+    {% if state == 'pending' %}<p class="alert alert-info">Todavía no hay datos EXIF guardados para esta foto. La extracción está pendiente en el inventario.</p>{% endif %}
+    {% else %}
     <p class="text-muted text-break">{{ file.relative_path }} · Generación {{ file.discovery_generation }}</p>
+    {% endif %}
     {{ fields([('Estado', status_label), ('Tipo multimedia', file.media_type), ('Tamaño (bytes)', file.size_bytes)]) }}
     {% if state == 'outdated' %}
     <p class="alert alert-warning">La extracción guardada corresponde a una versión anterior. Los campos que aparecen pueden haber cambiado.</p>

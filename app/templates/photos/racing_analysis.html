@@ -1,0 +1,294 @@
+{% extends "base.html" %}
+{% block title %}Análisis automático de competición{% endblock %}
+{% block styles %}
+<style>
+.dot-panel {color:#132740}
+.dot-panel .card {border-radius:.8rem;border-color:#dbe3eb}
+.dot-panel .dot-hero {background:#132740;color:#fff;border-left:5px solid #ef603b;border-radius:.8rem}
+.dot-panel .progress {height:9px;background:#dfe7ef}
+.dot-panel .progress-bar {background:#147965}
+.dot-panel .metric {font-size:1.55rem;font-weight:650;font-variant-numeric:tabular-nums}
+.dot-panel [hidden] {display:none!important}
+.dot-panel #filename {overflow-wrap:anywhere}
+</style>
+{% endblock %}
+{% block content %}
+<div class="dot-panel pb-5">
+<a href="{{ url_for('.catalog') }}">← Catálogo de competición</a>
+<a class="btn btn-sm {{'btn-warning' if alerts else 'btn-outline-secondary'}} align-self-center" href="{{url_for('.date_conflicts')}}">Conflictos de fechas ({{alerts|length}})</a>
+<a class="btn btn-outline-primary btn-sm my-2" href="{{url_for('.folder_progress')}}">Progreso por subcarpeta</a>
+<a class="btn btn-outline-primary btn-sm my-2" href="{{url_for('.coverage')}}">Auditoría de cobertura</a>
+<div id="omit-notice" role="status"></div>
+<section id="live-folder" class="card p-3 mt-2" hidden>
+  <strong id="active-kind">Carpeta en análisis</strong>
+  <div class="text-break text-primary fw-bold" id="active-path"></div>
+  <details id="batch-folders"><summary id="remaining-count"></summary><ol class="text-break" id="remaining-list"></ol></details>
+</section>
+<details class="card p-3 mt-2">
+  <summary class="fw-bold">Filtros por palabras clave · {{rules.include|length}} de inclusión · {{rules.exclude|length}} de exclusión</summary>
+  <form method="post" class="mt-2">
+    <input type="hidden" name="token" value="{{token}}">
+    <p class="small">Solo para el análisis automático de campeonatos reconocidos. Se busca en la ruta completa, sin distinguir mayúsculas. Separa las expresiones por comas o líneas. Basta una coincidencia de inclusión. Las exclusiones y omisiones tienen prioridad.</p>
+    <div class="row g-2">
+    {% for key,title,hint in [('include','Incluir solo rutas que contengan','Vacío permite todas las elegibles'),('exclude','Excluir rutas que contengan','entrenos, pruebas')] %}
+      <label class="col-md-6">{{title}}<textarea name="{{key}}" class="form-control" rows="2" placeholder="{{hint}}">{{ rules[key]|join(', ') }}</textarea></label>
+    {% endfor %}
+    </div>
+    <button class="btn btn-primary btn-sm mt-2" name="action" value="filters">Guardar filtros</button>
+    <span class="small">Para quitar los filtros, vacía ambas listas y guarda.</span>
+  </form>
+</details>
+<div id="automatic-plan">
+{% set omitted = info.omitted %}
+{% include 'photos/_automatic_folders.html' %}
+</div>
+<script>
+function bindOutside(){
+ const panel=document.getElementById('outside-plan');
+ if(!panel)return;
+ const get=id=>document.getElementById('outside-'+id);
+ const boxes=[...panel.querySelectorAll('[data-outside]')];
+ const visible=()=>boxes.filter(b=>!b.disabled && !b.closest('tr').hidden);
+ const selected=()=>boxes.filter(b=>b.checked);
+ function update(){
+   const list=visible(), n=list.filter(b=>b.checked).length;
+   get('all').checked=n>0 && n===list.length;
+   get('all').indeterminate=n>0 && n<list.length;
+   get('count').textContent=selected().length+' seleccionadas · '+n+' visibles';
+   get('go').disabled=!selected().length;
+ }
+ get('search').oninput=()=>{
+   for(const b of boxes)b.closest('tr').hidden=!b.value.toLowerCase().includes(get('search').value.toLowerCase());
+   update();
+ };
+ get('clear').onclick=()=>{boxes.forEach(b=>b.checked=false);update();};
+ get('all').onchange=()=>{visible().forEach(b=>b.checked=get('all').checked);update();};
+ for(const b of boxes)b.onchange=update;
+ async function send(list){
+   const notice=get('notice'), mode=get('mode');
+   const body=new URLSearchParams({token:{{token|tojson}},mode:mode.value});
+   list.forEach(b=>body.append('folder',b.value));
+   async function post(){
+     const res=await fetch({{url_for('.automatic_folders')|tojson}},{method:'POST',body});
+     if(!res.headers.get('content-type')?.includes('application/json'))throw Error('Actualiza la página y comprueba la cola.');
+     const data=await res.json();
+     if(!res.ok)throw Error(data.error);
+     return data;
+   }
+   panel.inert=true;
+   notice.textContent='Calculando fotos únicas disponibles…';
+   try{
+     const plan=await post();
+     const description=plan.photos+' fotos únicas en '+plan.folders+' de '+list.length+' carpetas seleccionadas';
+     if(!confirm(mode.selectedOptions[0].text+' · '+description+'. ¿Añadir a la cola?')){
+       notice.textContent='Cancelado. '+description;return;
+     }
+     body.set('stamp',plan.stamp);
+     notice.textContent='Guardando la selección…';
+     const result=await post();
+     const link=document.createElement('a');
+     link.href=result.link;link.textContent='Ver progreso';
+     notice.textContent=description+' en cola. '+(result.enabled?'':'El Dot sigue en pausa. ');
+     notice.append(link);
+     for(const b of list){
+       b.checked=false;
+       if(result.folders===list.length){
+         b.disabled=true;
+         b.closest('tr').lastElementChild.textContent='En cola';
+       }
+     }
+     update();
+   }catch(e){notice.textContent=e.message;}
+   finally{panel.inert=false;}
+ }
+ get('go').onclick=()=>send(selected());
+ for(const button of panel.querySelectorAll('[data-single]')){
+   button.onclick=()=>send([button.closest('tr').querySelector('[data-outside]')]);
+ }
+ update();
+}
+async function loadAutomaticPlan(){
+  const panel=document.getElementById('automatic-plan');
+  if(panel.inert)return;
+  panel.inert=true;
+  const message=document.getElementById('plan-message');
+  message.textContent='Consultando el inventario…';
+  try{
+    const response=await fetch({{url_for('.automatic_folders')|tojson}},{cache:'no-store'});
+    if(!response.ok)throw Error();
+    const html=await response.text();
+    const open=document.getElementById('omitted-folders').open;
+    const outsideOpen=document.getElementById('outside-plan')?.open;
+    panel.innerHTML=html;
+    bindOutside();
+    if(outsideOpen)document.getElementById('outside-plan').open=true;
+    document.getElementById('omitted-folders').open=open;
+  }catch{
+    message.textContent='No se pudo actualizar la lista. Comprueba el acceso a Carreras y vuelve a intentarlo.';
+  }finally{panel.inert=false;}
+}
+loadAutomaticPlan();
+</script>
+<div class="dot-hero p-4 mt-3 d-flex flex-wrap gap-3 justify-content-between align-items-center">
+  <div><h1 class="h3">Análisis automático</h1>
+    <div>Fórmula 1 · Fórmula 2 · Fórmula 3 · ELMS · Mundial de motociclismo · WorldSBK</div></div>
+  <div><span class="badge rounded-pill bg-light text-dark p-2" id="state" role="status">Consultando…</span></div>
+</div>
+{% for kind, message in get_flashed_messages(with_categories=true) %}
+  <div role="status" class="alert mt-3 alert-{{ kind }}">{{ message }}</div>
+{% endfor %}
+<div id="alert" class="alert alert-warning mt-3" hidden></div>
+<div class="row g-3 mt-1">
+ <div class="col-lg-7">
+  <section class="card h-100 p-4">
+    <div class="d-flex justify-content-between"><h2 class="h5" id="batch">Último lote</h2>
+      <strong id="fraction"></strong></div>
+    <div class="progress mt-2"><div id="bar" class="progress-bar"></div></div>
+    <p class="text-muted mt-2 small" id="filename"></p>
+    <div class="row mt-2">
+      {% for id, label in [('processed','Analizadas'),('proposals','Propuestas'),('findings','Hallazgos'),('errors','Errores')] %}
+      <div class="col-6 col-sm-3"><div class="metric" id="{{ id }}">0</div><small>{{ label }}</small></div>
+      {% endfor %}
+    </div>
+    <div id="method" class="small text-muted mt-2"></div>
+    <hr>
+    <strong id="coverage"></strong>
+    <div class="small text-muted" id="summary"></div>
+    <div class="mt-3"><a href="{{ url_for('.catalog',tab='pending') }}">Revisar pilotos</a> ·
+      <a href="{{ url_for('.findings',status='pending') }}">Ver hallazgos</a></div>
+  </section>
+ </div>
+ <div class="col-lg-5">
+  <section class="card h-100 p-4">
+    <h2 class="h5">Programación</h2>
+    <form method="post">
+     <input type="hidden" name="token" value="{{ token }}">
+     <div class="row g-2">
+      <label class="col-6">Fotos por lote
+       <input class="form-control" type="number" name="quantity" value="{{ info.quantity }}" min="1" max="5000" required>
+      </label>
+      <label class="col-6">Intervalo en minutos
+       <input class="form-control" type="number" name="minutes" value="{{ info.minutes }}" min="1" max="10080" required>
+      </label>
+     </div>
+     <p class="small text-muted my-2">Los cambios se aplican al siguiente lote. Si el anterior sigue activo, se espera a que termine.</p>
+     <button class="btn btn-primary" name="action" value="save">Guardar cambios</button>
+    </form>
+    <hr>
+    <section class="border rounded p-3 mb-3">
+     <h3 class="h6">Sin identificar · F1 y categorías de apoyo</h3>
+     <p class="small">Contrasta F1, GP2, GP3, Fórmula 2 y Fórmula 3 según la prueba y la fecha. Procesa los lotes consecutivamente y mantiene la programación en pausa.</p>
+     {% if info.mixed_job %}<a href="{{url_for('.folder_progress',id=info.mixed_job.id)}}">Trabajo #{{info.mixed_job.id}} · Progreso por subcarpeta</a>{% endif %}
+     <div id="mixed-progress" class="my-2"></div>
+     <form method="post">
+      <input type="hidden" name="token" value="{{token}}">
+      <button class="btn btn-success" name="action" value="mixed" id="mixed-start" hidden>Iniciar reanálisis de F1</button>
+      <button class="btn btn-outline-primary" name="action" value="prepare_mixed" id="mixed-prepare" hidden>Preparar fotos sin identificar de F1</button>
+     </form>
+    </section>
+    <div class="mb-2" id="next"></div>
+    <form method="post" class="d-flex gap-2 flex-wrap">
+      <input type="hidden" name="token" value="{{ token }}">
+      <button id="now" class="btn btn-outline-primary" name="action" value="now" hidden>Ejecutar ahora</button>
+      <button id="pause" class="btn btn-outline-danger" name="action" value="pause" hidden>Pausar</button>
+      <button id="resume" class="btn btn-success" name="action" value="resume" hidden>Reanudar</button>
+    </form>
+  </section>
+ </div>
+</div>
+<p class="text-muted small my-3">Funciona mientras el servidor de la aplicación esté abierto. Solo analiza fotos indexadas con SHA-256 en Carreras. El reconocimiento es local. Se consultan clasificaciones públicas por fecha y categoría sin enviar fotos. Si no están disponibles se usa el catálogo local. Cada propuesta requiere revisión.</p>
+<section class="card p-3">
+ <h2 class="h5">Últimas ejecuciones</h2>
+ <div class="table-responsive"><table class="table align-middle text-nowrap mb-0">
+ <thead><tr>{% for col in ['Lote','Inicio','Fin','Estado','Analizadas','Por dorsal','Por similitud','Hallazgos','Errores','Sin identificar','Con piloto (%)'] %}<th>{{ col }}</th>{% endfor %}</tr></thead>
+ <tbody id="history"></tbody></table></div>
+<p class="small mt-2">Con piloto mide fotos con al menos una propuesta sobre las analizadas sin errores. No mide aciertos. El enlace muestra las que siguen sin identificar en Carreras. Los lotes anteriores carecen de desglose por foto.</p>
+ <div class="mt-2 small text-muted" id="retry"></div>
+ <ul class="small text-break" id="failures"></ul>
+</section>
+</div>
+{% endblock %}
+{% block scripts %}
+{% include 'photos/_racing_omit.html' %}
+<script>
+(() => {
+ const el = id => document.getElementById(id);
+ const states = {running:'En curso', interrupted:'Interrumpido', completed:'Finalizado',
+  paused:'Pausado', failed:'Error', empty:'Sin fotos disponibles', resumed:'Reanudado'};
+ function display(data) {
+   const r = data.runs[0] || {};
+   const busy = r.state === 'running';
+   el('alert').hidden = !data.message;
+   el('alert').textContent = data.message;
+   const job=data.mixed_job, active=job && ['manual_ready','running'].includes(job.state);
+   el('mixed-progress').textContent=job ? job.processed+' / '+job.target+' fotos · '+(active?'En curso':job.state==='completed'?'Finalizado':'En pausa') : '';
+   el('mixed-start').hidden=!job || job.state!=='manual' || busy || data.enabled;
+   el('mixed-prepare').hidden=busy || data.enabled || (job && job.state!=='completed');
+   el('state').textContent = busy ? ((data.enabled || active) ? 'Analizando' : 'Pausando…') :
+     (!data.enabled ? 'En pausa' : 'Programación activa');
+   el('pause').hidden = !data.enabled && !active;
+   el('resume').hidden = data.enabled || busy || !!active;
+   el('now').hidden = !data.enabled || busy;
+   el('next').textContent = !data.enabled ? 'Sin ejecución programada' : (data.next_due ? (busy ? 'Siguiente lote al finalizar' : 'Pendiente de inicio') : 'Próximo inicio previsto · '+data.next_run);
+   el('batch').textContent = busy ? 'Lote en curso' : 'Último lote';
+   const done = (r.processed || 0) + (r.errors || 0);
+   el('bar').style.width = (r.target ? 100*done/r.target : 0)+'%';
+   el('fraction').textContent = done+' / '+(r.target ?? data.quantity);
+   el('live-folder').hidden=!(busy && r.folder);
+   el('active-path').textContent=r.folder || '';
+   el('active-kind').textContent='Carpeta en análisis · '+(data.manual?'Selección manual':'Automático');
+   const folders=data.remaining || [];
+   el('batch-folders').hidden=!folders.length;
+   el('remaining-count').textContent='Rutas del lote desde la foto actual ('+folders.length+')';
+   el('remaining-list').replaceChildren(...folders.map(path=>{
+     const li=document.createElement('li');li.textContent=path;return li;
+   }));
+   document.querySelectorAll('[data-automatic]').forEach(box=>{
+     const active=busy && box.dataset.omit===r.folder;
+     box.closest('tr').classList.toggle('table-primary',active);
+     box.closest('tr').querySelector('[data-active]').hidden=!active;
+   });
+   el('filename').textContent = r.current_file || states[r.state] || 'Sin ejecuciones todavía';
+   for (const key of ['processed','proposals','findings','errors']) el(key).textContent=r[key]||0;
+   el('method').textContent = 'Propuestas por dorsal y texto: '+((r.proposals||0)-(r.visual||0))+' · Por similitud visual: '+(r.visual||0);
+   el('coverage').textContent = data.available === null ? 'Inventario pendiente de consultar' :
+     data.covered+' de '+data.available+' fotos candidatas revisadas';
+   el('summary').textContent = data.total+' fotos únicas en el historial, incluidas las revisiones anteriores.';
+   el('history').replaceChildren();
+   for (const run of data.runs) {
+     const tr=document.createElement('tr');
+     for (const v of [run.id,run.started,run.finished,states[run.state],run.processed,run.proposals-run.visual,run.visual,run.findings,run.errors]) {
+       const td=document.createElement('td'); td.textContent=v; tr.append(td);
+     }
+     const unknown=document.createElement('td'), percent=document.createElement('td');
+     if(run.unknown>0){
+       const link=document.createElement('a');
+       link.href={{url_for('.unidentified')|tojson}}+'?run='+run.id;
+       link.className='btn btn-sm btn-outline-primary text-nowrap';
+       link.textContent='Ver ('+run.unknown+')';
+       unknown.append(link);
+     }else unknown.textContent=run.unknown ?? (run.processed?'Sin desglose':'—');
+     percent.textContent=run.identified_pct==null?'—':run.identified_pct.toLocaleString('es-ES')+' %';
+     tr.append(unknown,percent);
+     el('history').append(tr);
+   }
+   el('retry').textContent = data.retry ? data.retry+' archivos para reintentar en el primer lote que empiece al menos una hora después del fallo.' : '';
+   el('failures').replaceChildren();
+   for (const f of data.failures) {
+     const li=document.createElement('li'); li.textContent=f.path+' · '+f.reason; el('failures').append(li);
+   }
+ }
+ display({{ info|tojson }});
+ async function refresh() {
+   try {
+     const r=await fetch({{ url_for('.analysis_status')|tojson }},{cache:'no-store'});
+     if (!r.ok) throw Error();
+     display(await r.json());
+   } catch {
+     el('state').textContent='Sin conexión con el servidor';
+   } finally {setTimeout(refresh,5000);}
+ }
+ refresh();
+})();
+</script>
+{% endblock %}

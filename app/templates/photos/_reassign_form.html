@@ -1,0 +1,8 @@
+{% if reassign %}
+<form method="post" id="reassign-form">
+<input type="hidden" name="token" value="{{token}}">
+<div id="reassign-keys"></div>
+{% include 'photos/_pilot_assignment.html' %}
+</form>
+<style>#pilot{width:min(95vw,680px);max-height:92vh;overflow:auto;background:var(--app-surface);color:var(--app-text);border:1px solid var(--app-border);border-radius:12px}#pilot::backdrop{background:#081627bf}</style>
+{% endif %}

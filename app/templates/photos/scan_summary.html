@@ -25,7 +25,7 @@
 {% endblock %}
 
 {% block content %}
-<div class="container mt-4">
+<div class="container mt-4" data-scan-actions data-changes="{{ url_for('photos.multimedia_explorer.folder_changes', folder_id=0) }}">
     <div class="d-flex justify-content-between align-items-center mb-4">
         <h1>Análisis de Archivos Multimedia</h1>
     </div>
@@ -45,6 +45,7 @@
         </div>
     </div>
 
+    <div role="status" id="scanFeedback" class="small mb-2"></div>
     <p class="small" data-scan-inventory="{{ url_for('photos.multimedia_explorer.scan_inventory') }}">
         El inventario actual incluye las subcarpetas registradas. Las cifras muestran resultados vigentes sobre archivos aplicables.
         EXIF incluye archivos revisados sin metadatos. El análisis visual cuenta imágenes con SHA-256 vigente.
@@ -148,7 +149,7 @@
                     <a href="{{ url_for('photos.edit_scan_summary', id=summary.id) }}" class="btn btn-sm btn-outline-primary">
                         <i class="bi bi-edit"></i> Editar
                     </a>
-                    <button class="btn btn-sm btn-outline-danger delete-btn" data-id="{{ summary.id }}">
+                    <button class="btn btn-sm btn-outline-danger delete-btn" data-path="{{ summary.path }}" data-url="{{ url_for('photos.delete_scan_summary', id=summary.id) }}" data-id="{{ summary.id }}">
                         <i class="bi bi-trash"></i> Eliminar
                     </button>
                 </div>
@@ -191,9 +192,9 @@
                         <a class="btn btn-sm btn-outline-primary" href="{{ url_for('photos.duplicate_review_page', reference='summary-' ~ summary.id) }}">Buscar duplicados</a>
                     </td>
                     <td class="summary-actions-column text-nowrap d-none">
-                        <button type="button" class="btn btn-sm btn-outline-secondary me-1 mb-1" title="Actualizar">Actualizar</button>
-                        <button type="button" class="btn btn-sm btn-outline-secondary me-1 mb-1" title="Eliminar">Eliminar</button>
-                        <button type="button" class="btn btn-sm btn-outline-secondary me-1 mb-1" title="Comparar">Comparar</button>
+                        <button type="button" class="btn btn-sm btn-outline-secondary me-1 mb-1" data-refresh>Actualizar</button>
+                        <button type="button" class="btn btn-sm btn-outline-secondary me-1 mb-1 delete-btn" data-path="{{ summary.path }}" data-url="{{ url_for('photos.delete_scan_summary', id=summary.id) }}">Eliminar</button>
+                        <button type="button" class="btn btn-sm btn-outline-secondary me-1 mb-1" data-compare>Comparar</button>
                     </td>
                 </tr>
                 {% else %}
@@ -260,7 +261,8 @@
 {% endblock %}
 
 {% block scripts %}
-<script defer src="{{ url_for('static', filename='js/scan_inventory.js') }}"></script>
+<script defer src="{{ url_for('static', filename='js/scan_inventory.js', v='20261229') }}"></script>
+<script defer src="{{ url_for('static', filename='js/scan_summary_actions.js') }}"></script>
 <script>
 document.addEventListener('DOMContentLoaded', function() {
     const modeButtons = {
@@ -288,28 +290,6 @@ document.addEventListener('DOMContentLoaded', function() {
         });
     });
 
-    // Eliminar escaneo
-    document.querySelectorAll('.delete-btn').forEach(btn => {
-        btn.addEventListener('click', async function() {
-            if (confirm('¿Está seguro de que desea eliminar este resumen?')) {
-                const id = this.dataset.id;
-                try {
-                    const response = await fetch(`/photos/api/scan-summary/${id}`, {
-                        method: 'DELETE'
-                    });
-                    
-                    if (response.ok) {
-                        location.reload();
-                    } else {
-                        const error = await response.json();
-                        alert('Error: ' + error.message);
-                    }
-                } catch (error) {
-                    alert('Error al eliminar: ' + error);
-                }
-            }
-        });
-    });
 });
 </script>
 {% endblock %}

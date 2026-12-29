@@ -84,6 +84,7 @@ class MultimediaFolderDiscoveryTestCase(unittest.TestCase):
             self.temp_path / 'discovery.db'
         ).replace('\\', '/')
         TestConfig.TESTING = True
+        TestConfig.MULTIMEDIA_WORKER_LOG_DIR = self.temp_path / 'worker-logs'
         TestConfig.MULTIMEDIA_ALLOWED_ROOTS = [
             str(self.root_one),
             str(self.root_two),
@@ -355,6 +356,34 @@ class MultimediaFolderDiscoveryTestCase(unittest.TestCase):
 
         self.assertEqual(job.status, 'completed')
         self.assertEqual(scan_state['upserts'], 1)
+
+    def test_explorer_update_after_folder_and_file_changes(self):
+        root_id = self.register_root()
+        previous = self.start_and_run(root_id)
+        self.nested.rename(self.root_one / 'renamed')
+        (self.root_one / 'root.jpg').rename(self.root_one / 'new.jpg')
+        (self.root_one / 'renamed' / 'added.jpg').write_bytes(b'new')
+        with patch('app.routes.photos.start_discovery_process'):
+            response = self.client.post('/photos/api/inventory/discovery/jobs', json={
+                'root_id': root_id, 'path': str(self.root_one), 'operation': 'update', 'sha_mode': 'manual',
+            })
+        self.assertEqual(response.status_code, 202)
+        data = response.get_json()
+        run_discovery_job(self.app, data['job']['id'])
+        job = self.client.get(data['progress_url']).get_json()['job']
+        self.assertEqual(job['status'], 'completed')
+        root = self.client.get('/photos/api/explorer/roots').get_json()['items'][0]
+        self.assertNotEqual(root['generation'], previous.generation)
+        self.assertEqual(root['generation'], job['generation'])
+        children = self.client.get(f"/photos/api/explorer/folders/{root['folder_id']}/children")
+        self.assertEqual([item['name'] for item in children.get_json()['items']], ['renamed'])
+        with self.app.app_context():
+            files = MultimediaDiscoveredFile.query.filter_by(
+                root_id=root_id, discovery_generation=job['generation'],
+            ).all()
+            self.assertEqual({Path(f.path).name for f in files if f.media_type},
+                             {'new.jpg', 'added.jpg', 'nested.mp4'})
+            self.assertFalse(any('nested' in Path(f.path).parent.parts for f in files))
 
     def test_new_generation_keeps_active_snapshot_until_promotion(self):
         root_id = self.register_root()
@@ -1234,6 +1263,9 @@ class MultimediaFolderDiscoveryTestCase(unittest.TestCase):
 
             result = clear_multimedia_inventory()
             self.assertCountEqual(result['cleared_tables'], [
+                'multimedia_metadata_checkpoint',
+                'multimedia_metadata',
+                'multimedia_metadata_job',
                 'multimedia_duplicate_review',
                 'multimedia_visual_job',
                 'multimedia_index_job',
@@ -1460,6 +1492,11 @@ class MultimediaFolderDiscoveryTestCase(unittest.TestCase):
 
     def test_unexpected_worker_failure_persists_traceback_and_process_context(self):
         root_id = self.register_root()
+        # Use a valid SQLite database without application tables to reach the worker query.
+        import sqlite3
+        conn = sqlite3.connect(self.temp_path / 'worker-without-schema.db')
+        conn.execute('CREATE TABLE placeholder (id INTEGER)')
+        conn.close()
         missing_schema_uri = 'sqlite:///' + str(
             self.temp_path / 'worker-without-schema.db'
         ).replace('\\', '/')

@@ -26,6 +26,9 @@
                     <li class="nav-item">
                         <a class="nav-link" href="{{ url_for('main.index') }}">Inicio</a>
                     </li>
+                    <li class="nav-item">
+                        <a class="nav-link" href="{{ url_for('photos.inventory_dashboard') }}"{% if request.endpoint == 'photos.inventory_dashboard' %} aria-current="page"{% endif %}>Inventario multimedia</a>
+                    </li>
                     <li class="nav-item dropdown">
                         <a class="nav-link dropdown-toggle" href="{{ url_for('photos.index') }}" id="photosDropdown" role="button" 
                            data-bs-toggle="dropdown" aria-expanded="false">
@@ -34,14 +37,20 @@
                         <ul class="dropdown-menu" aria-labelledby="photosDropdown">
                             <li><a class="dropdown-item" href="{{ url_for('photos.hub') }}">Centro de Fotos</a></li>
                             <li><a class="dropdown-item" href="{{ url_for('main.photos') }}">Analizar contenido</a></li>
-                            <li><a class="dropdown-item" href="{{ url_for('photos.inventory_dashboard') }}">Inventario multimedia</a></li>
                             <li><a class="dropdown-item" href="{{ url_for('photos.explorer_page') }}"{% if request.endpoint == 'photos.explorer_page' %} aria-current="page"{% endif %}>Explorador multimedia</a></li>
                             <li><a class="dropdown-item" href="{{ url_for('photos.duplicate_review_page') }}">Duplicados multimedia</a></li>
                             <li><a class="dropdown-item" href="{{ url_for('photos.scan_summary') }}">Resumen de Archivos Multimedia</a></li>
                         </ul>
                     </li>
-                    <li class="nav-item">
-                        <a class="nav-link" href="{{ url_for('videos.index') }}">Videos</a>
+                    <li class="nav-item dropdown">
+                        <a class="nav-link dropdown-toggle" href="#" data-bs-toggle="dropdown" role="button" aria-expanded="false">Racing</a>
+                        <ul class="dropdown-menu">
+                        {% for key,title in [('catalog','Catálogo de competición'),('statistics','Estadísticas'),('gallery','Ver'),('catalog_status','Estado de catalogación'),('organize','Organizar fotografías')] %}
+                            <li><a class="dropdown-item" href="{{url_for('racing.'~key)}}">{{title}}</a></li>
+                        {% endfor %}
+                        </ul>
+                    </li>
+                    <li class="nav-item"><a class="nav-link" href="{{ url_for('videos.index') }}">Videos</a>
                     </li>
                     <li class="nav-item">
                         <a class="nav-link" href="{{ url_for('main.utilities') }}">Utilidades</a>

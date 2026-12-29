@@ -9,14 +9,11 @@ from pathlib import Path
 import rawpy
 from PIL import Image, ImageOps, UnidentifiedImageError
 
+from config import RAW_EXTENSIONS
+
 VISUAL_HASH_VERSION = 1
 _HASH_SIZE = 8
 _DCT_SIZE = 32
-_RAW_EXTENSIONS = {
-    '.3fr', '.arw', '.cr2', '.cr3', '.dcr', '.dng', '.erf', '.fff',
-    '.iiq', '.kdc', '.mef', '.mos', '.mrw', '.nef', '.nrw', '.orf',
-    '.pef', '.raf', '.raw', '.rw2', '.rwl', '.sr2', '.srf', '.x3f',
-}
 _PIL_FORMATS = {
     'BMP', 'DDS', 'GIF', 'ICO', 'JPEG', 'JPEG2000', 'PNG', 'PPM',
     'TGA', 'TIFF', 'WEBP',
@@ -245,7 +242,7 @@ def compute_visual_hashes(
     initial_signature = stat_signature(file_path.stat())
     errors = []
 
-    if file_path.suffix.lower() in _RAW_EXTENSIONS:
+    if file_path.suffix.lower() in RAW_EXTENSIONS:
         try:
             hashes = _hash_with_rawpy(file_path, max_pixels, root)
         except Exception as exc:
@@ -260,7 +257,7 @@ def compute_visual_hashes(
     else:
         return hashes[0], hashes[1], signature_token(file_path.stat())
 
-    if file_path.suffix.lower() not in _RAW_EXTENSIONS:
+    if file_path.suffix.lower() not in RAW_EXTENSIONS:
         try:
             hashes = _hash_with_rawpy(file_path, max_pixels, root)
         except Exception as exc:

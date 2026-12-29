@@ -188,17 +188,16 @@ class MultimediaDashboardTestCase(unittest.TestCase):
         response = self.client.get('/photos/inventory')
         self.assertEqual(response.status_code, 200)
         self.assertIn(b'Inventario multimedia', response.data)
-        self.assertIn(b'photos_scan_summary', response.data)
-        self.assertIn(b'Carpeta descubierta para analizar', response.data)
-        self.assertIn(
-            b'Primero debe completarse correctamente el descubrimiento',
-            response.data,
-        )
+        self.assertIn(b'id="inventoryScopeMode"', response.data)
+        self.assertIn(b'id="inventorySelectFolder"', response.data)
+        self.assertIn(b'id="inventoryUpdateDiscovery"', response.data)
+        self.assertIn(b'data-force="visual"', response.data)
 
         self.app.config['VISUAL_ANALYSIS_ENABLED'] = False
         disabled = self.client.get('/photos/inventory')
         self.assertEqual(disabled.status_code, 200)
-        self.assertIn(b'An\xc3\xa1lisis visual no disponible', disabled.data)
+        self.assertIn(b'data-visual-enabled="false"', disabled.data)
+        self.assertNotIn(b'data-force="visual"', disabled.data)
         unavailable = self.client.post(
             '/photos/api/inventory/visual/jobs',
             json={'root_id': self.root_id, 'relative_path': ''},
@@ -513,8 +512,11 @@ class MultimediaDashboardTestCase(unittest.TestCase):
         self.assertEqual(missing.status_code, 404)
 
     def test_completed_discovery_selects_source_and_scopes_both_analyses(self):
+        photo = self.root / 'child' / 'discovered.jpg'
+        photo.parent.mkdir(exist_ok=True)
+        Image.new('RGB', (16, 16), 'green').save(photo)
         self._complete_discovery()
-        self._record('child/discovered.jpg')
+        self._record('child/discovered.jpg', size_bytes=photo.stat().st_size, mtime_ns=photo.stat().st_mtime_ns)
 
         sources = self.client.get(
             '/photos/api/inventory/discovery/analysis-sources'
@@ -635,6 +637,7 @@ class MultimediaDashboardTestCase(unittest.TestCase):
             job.active_lock = None
             job.lease_expires_at = datetime.utcnow() - timedelta(seconds=1)
             job_id = job.id
+            MultimediaOperationLock.query.filter_by(scan_token=job.scan_token).delete()
             db.session.commit()
 
         with patch('app.routes.photos.start_index_process') as start_worker:
@@ -650,18 +653,20 @@ class MultimediaDashboardTestCase(unittest.TestCase):
             )
 
     def test_visual_analysis_and_similarity_reuse_phase_two_services(self):
-        self._complete_discovery(include_subfolders=False)
         image_path = self.root / 'visual.png'
         Image.new('RGB', (16, 16), 'green').save(image_path)
+        copy_path = self.root / 'copy.png'
+        copy_path.write_bytes(image_path.read_bytes())
+        self._complete_discovery(include_subfolders=False)
         first_id = self._record(
-            'visual.png',
+            'visual.png', size_bytes=image_path.stat().st_size, mtime_ns=image_path.stat().st_mtime_ns,
             visual_phash='0000000000000000',
             visual_dhash='0000000000000000',
             visual_algorithm_version=1,
             visual_status='indexed',
         )
         second_id = self._record(
-            'copy.png',
+            'copy.png', size_bytes=copy_path.stat().st_size, mtime_ns=copy_path.stat().st_mtime_ns,
             visual_phash='0000000000000000',
             visual_dhash='0000000000000000',
             visual_algorithm_version=1,

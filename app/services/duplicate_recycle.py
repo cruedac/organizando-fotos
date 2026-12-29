@@ -13,24 +13,24 @@ from app.services.multimedia_indexer import calculate_sha256
 from app.services.multimedia_operation_lock import paths_overlap
 
 
-def reviewed_images(config, decision):
+def reviewed_images(config, decision, *, media=False):
     query = MultimediaFile.query.join(
         MultimediaDuplicateReview, review_decision_condition()
     ).filter(
-        exact_indexed_condition(), MultimediaFile.media_type == 'image',
+        exact_indexed_condition(), MultimediaFile.media_type.in_(('image', 'video') if media else ('image',)),
         MultimediaDuplicateReview.decision == decision,
     )
     allowed = _roots_filter(_configured_roots(config))
     return query.filter(allowed) if allowed is not None else query
 
 
-def _pair(config, file_id, digest, path):
-    candidate = reviewed_images(config, 'candidate').filter(
+def _pair(config, file_id, digest, path, *, media=False):
+    candidate = reviewed_images(config, 'candidate', media=media).filter(
         MultimediaFile.id == file_id, MultimediaFile.sha256 == digest, MultimediaFile.path == path,
     ).first()
     if not candidate:
         raise ValueError('La candidata ha cambiado. Actualiza la lista.')
-    copies = reviewed_images(config, 'keep').filter(MultimediaFile.sha256 == digest).limit(2).all()
+    copies = reviewed_images(config, 'keep', media=media).filter(MultimediaFile.sha256 == digest).limit(2).all()
     if len(copies) != 1:
         raise ValueError('El grupo necesita una única foto marcada para conservar.')
     return candidate, copies[0]

@@ -98,6 +98,7 @@
         const navbar = document.querySelector('.navbar');
         if (navbar) observer.observe(navbar);
         observer.observe(element('notice'));
+        observer.observe(element('update-panel'));
         window.addEventListener('resize', fit);
         fit();
     }
@@ -305,6 +306,97 @@
         return current.folder;
     }
 
+    const update = element('update');
+    const formUpdate = element('update-form');
+    const rootChoice = element('update-root');
+    const updateDialog = element('update-dialog');
+    const detail = element('update-detail');
+    const retryUpdate = element('update-retry');
+    const storageKey = 'explorer.discoveryJob';
+    let registered = [];
+    let tracking = false;
+
+    function updateStatus(text, busy) {
+        tracking = busy;
+        update.disabled = busy || !registered.length;
+        element('update-panel').hidden = false;
+        element('update-status').textContent = text;
+    }
+
+    rootChoice.onchange = () => {
+        const root = registered.find(item => String(item.root_id) === rootChoice.value);
+        element('update-range').textContent = root ? root.root_path +
+            (root.include_subfolders || root.registered_subfolders ?
+                ' · Incluye subcarpetas' : ' · Solo archivos directos, según la configuración del inventario') : '';
+    };
+    update.onclick = () => {
+        rootChoice.replaceChildren(...registered.map(root => new Option(root.root_path, root.root_id)));
+        if (scope) rootChoice.value = String(scope.folder.root_id);
+        rootChoice.onchange();
+        element('update-sha').checked = false;
+        updateDialog.showModal();
+    };
+    element('update-cancel').onclick = () => updateDialog.close();
+
+    async function monitorUpdate(id) {
+        detail.href = formUpdate.dataset.detail.replace(/0$/, String(id));
+        detail.hidden = false;
+        retryUpdate.hidden = true;
+        updateStatus('Consultando actualización…', true);
+        try {
+            const response = await fetch(formUpdate.dataset.url + '/' + id, {cache: 'no-store'});
+            if (!response.ok) throw new Error('No se pudo consultar el trabajo.');
+            const {job} = await response.json();
+            const counts = job.root_path + ' · ' + job.folders_processed + '/' + job.folders_total +
+                ' carpetas · ' + job.files_found + ' archivos';
+            if (['pending', 'running', 'stopping'].includes(job.persisted_status) && job.status !== 'worker_lost') {
+                updateStatus((job.status === 'stopping' ? 'Deteniendo' : 'Actualizando') + ' · ' + counts, true);
+                setTimeout(() => monitorUpdate(id), 4000);
+                return;
+            }
+            try { sessionStorage.removeItem(storageKey); } catch { /* Optional storage. */ }
+            if (job.status !== 'completed') {
+                updateStatus('Actualización sin completar · ' + counts + '. ' +
+                    (job.error_message || 'Consulta el detalle del trabajo en Inventario.'), false);
+                return;
+            }
+            const previous = scope?.folder;
+            await loadRoots(previous, scope?.descendants);
+            const moved = previous && scope && previous.root_id === job.root_id &&
+                previous.relative_path !== scope.folder.relative_path;
+            updateStatus('Inventario actualizado · ' + counts +
+                (moved ? '. No se pudo recuperar la carpeta anterior. Mostrando ' + scope.folder.path : '') +
+                (job.automatic_sha ? '. Consulta el progreso de SHA-256 en Inventario.' : ''), false);
+        } catch (error) {
+            updateStatus(message(error), false);
+            retryUpdate.hidden = false;
+            retryUpdate.onclick = () => monitorUpdate(id);
+        }
+    }
+
+    formUpdate.onsubmit = async event => {
+        event.preventDefault();
+        if (tracking) return;
+        const root = registered.find(item => String(item.root_id) === rootChoice.value);
+        updateDialog.close();
+        if (!root) return;
+        detail.hidden = retryUpdate.hidden = true;
+        updateStatus('Iniciando actualización de ' + root.root_path + '…', true);
+        try {
+            const response = await fetch(formUpdate.dataset.url, {
+                method: 'POST', headers: {'Content-Type': 'application/json'},
+                body: JSON.stringify({root_id: root.root_id, path: root.root_path, operation: 'update',
+                    sha_mode: element('update-sha').checked ? 'automatic' : 'manual'})
+            });
+            const result = await response.json();
+            if (!response.ok) throw new Error(result.error || 'No se pudo iniciar la actualización.');
+            try { sessionStorage.setItem(storageKey, String(result.job.id)); } catch { /* Continue polling. */ }
+            monitorUpdate(result.job.id);
+        } catch (error) {
+            updateStatus(message(error) + ' Comprueba los trabajos en Inventario antes de reintentar.', false);
+        }
+    };
+
     async function loadRoots(previous = null, descendants = false) {
         treeController?.abort();
         scope?.controller.abort();
@@ -326,6 +418,8 @@
         try {
             const { items } = await read('roots', {}, signal);
             if (signal.aborted) return;
+            registered = items;
+            update.disabled = tracking || !items.length;
             const roots = items.map((root) => renderNode({
                 id: root.folder_id, root_id: root.root_id, generation: root.generation,
                 name: root.label, path: root.root_path, relative_path: '',
@@ -484,6 +578,12 @@
     }
 
     function renderSummary(data) {
+        const organizer = document.getElementById('open-organizer');
+        if (organizer) {
+            const url = new URL(organizer.href);
+            url.searchParams.set('folder', data.folder.id);
+            organizer.href = url.href;
+        }
         const path = make('div', data.folder.path, 'explorer-path');
         const discovered = make('small', `Último descubrimiento: ${formatDate(data.folder.discovered_at || data.root.discovered_at, true)}`);
         const groups = [['Directos', data.direct], ['Acumulados', data.accumulated]];
@@ -808,5 +908,9 @@
         if (scope?.trail[scope.page + 1]) loadFiles(scope, scope.page + 1);
     });
     setupLayout();
-    loadRoots();
+    loadRoots().then(() => {
+        let id;
+        try { id = sessionStorage.getItem(storageKey); } catch { return; }
+        if (id && /^[0-9]+$/.test(id)) monitorUpdate(id);
+    });
 })();

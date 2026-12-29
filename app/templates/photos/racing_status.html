@@ -1,0 +1,84 @@
+{% extends "base.html" %}
+{% block title %}Estado de catalogación · Racing{% endblock %}
+{% block content %}
+{% include 'photos/_racing_nav.html' %}
+<h1 class="h3">Estado de catalogación</h1>
+<p>Carpetas con imágenes en Carreras y rutas de trabajos manuales. Cada fila cuenta solo sus archivos directos.</p>
+<form class="card p-3 mb-3">
+<div class="row g-2">
+{% for key,title,choices in [('year','Temporada',years),('category','Categoría',categories),('state','Estado',['Sin analizar','Parcial','Completa','Sin índice válido'])] %}
+<label class="col-md-3">{{title}}<select name="{{key}}" class="form-select"><option value="">Todos</option>
+{% for v in choices %}<option {{'selected' if filters[key]==v}}>{{v}}</option>{% endfor %}</select></label>
+{% endfor %}
+<label class="col-md-3">Mostrar<select name="access" class="form-select"><option value="">Todas las carpetas</option>
+{% for k,v in [('auto','Alcance automático'),('omitted','Omitidas manualmente'),('outside','Fuera del alcance'),('errors','Con errores'),('invalid','Con archivos sin índice válido')] %}
+<option value="{{k}}" {{'selected' if filters.access==k}}>{{v}}</option>{% endfor %}</select></label>
+<div class="col-md-5"><input type="search" class="form-control" name="q" placeholder="Buscar por ruta" aria-label="Buscar por ruta" value="{{filters.q}}"></div>
+<div class="col"><button class="btn btn-primary">Filtrar</button>
+<a class="btn btn-link" href="{{url_for('.catalog_status')}}">Limpiar</a>
+<a class="btn btn-outline-primary" href="{{url_for('.catalog_status',export='csv',**filters)}}">Exportar vista a CSV</a></div>
+</div></form>
+<div class="row g-2 mb-3">
+{% for state,color in [('Sin analizar','danger'),('Parcial','warning'),('Completa','success'),('Sin índice válido','secondary')] %}
+<div class="col-6 col-md-3"><div class="card p-3 border-start border-{{color}}"><strong class="fs-4">{{rows|selectattr('state','equalto',state)|list|length}}</strong>{{state}}</div></div>
+{% endfor %}</div>
+<p class="small">Los porcentajes se calculan sobre fotos únicas por carpeta con índice válido. Pendientes incluye errores y reanálisis. Una carpeta completa puede tener fotos sin piloto confirmado.</p>
+<form id="queue">
+<div class="d-flex flex-wrap gap-2 mb-2 align-items-center">
+<strong>{{rows|length}} carpetas</strong>
+<select name="mode" class="form-select w-auto" aria-label="Fotos que se analizarán">
+<option value="new">Solo sin intento registrado</option><option value="error">Reintentar errores</option>
+<option value="unconfirmed">Todas excepto las confirmadas</option><option value="all">Todas las fotografías</option></select>
+<button class="btn btn-primary" id="send" disabled>Analizar selección</button>
+<a href="{{url_for('.analysis')}}">Gestionar omisiones y pausas</a></div>
+<p class="small">La selección manual permite analizar categorías y palabras excluidas de la programación. Las rutas omitidas permanecen bloqueadas.</p>
+<div id="notice" role="status"></div>
+<div class="table-responsive" style="max-height:63vh">
+<table class="table table-sm align-middle small"><thead class="sticky-top">
+<tr><th><input type="checkbox" class="form-check-input" id="all" aria-label="Seleccionar todas las disponibles"></th>
+{% for h in ['Carpeta','Estado','Archivos','Únicas','Analizadas','Con piloto','Pendientes','Sin intento','Errores','Análisis','Identificación'] %}<th>{{h}}</th>{% endfor %}</tr></thead>
+<tbody>{% for r in rows %}{% set c=r.counts %}
+<tr><td><input type="checkbox" class="form-check-input" name="folder" value="{{r.folder}}" aria-label="Seleccionar {{r.folder}}" {{'disabled' if r.lock}}></td>
+<td style="min-width:16rem;overflow-wrap:anywhere"><strong>{{r.year}} · {{r.category}}</strong><br>{{r.folder}}</td>
+<td style="min-width:9rem"><span class="badge bg-{{'success' if r.state=='Completa' else 'danger' if r.state=='Sin analizar' else 'secondary'}}">{{r.state}}</span><br>{{r.reason or 'Automática'}}
+{% if r.lock and r.lock!=r.reason %}<br>{{r.lock}}{% endif %}</td>
+<td>{{c.files}}{% if c.invalid %}<br>{{c.invalid}} sin índice{% endif %}</td>
+{% for n in [c['total'],c.done,c.confirmed,r.pending,c.new,c.error] %}<td>{{n}}</td>{% endfor %}
+{% for n in [r.analysed,r.identified] %}<td>{% if n is not none %}{{n}} %<progress style="width:5rem" max="100" value="{{n}}"></progress>{% else %}—{% endif %}</td>{% endfor %}
+</tr>{% else %}<tr><td colspan="12">Sin carpetas para estos filtros.</td></tr>{% endfor %}</tbody></table>
+</div></form>
+<script>
+(()=>{
+ const form=document.getElementById('queue'), all=document.getElementById('all'),send=document.getElementById('send'),notice=document.getElementById('notice');
+ const boxes=[...form.querySelectorAll('[name=folder]:enabled')];
+ function update(){
+   const n=boxes.filter(b=>b.checked).length;
+   send.disabled=!n;send.textContent='Analizar selección ('+n+')';
+   all.checked=n>0&&n===boxes.length;all.indeterminate=n>0&&!all.checked;
+ }
+ all.onchange=()=>{boxes.forEach(b=>b.checked=all.checked);update()};
+ boxes.forEach(b=>b.onchange=update);
+ form.onsubmit=async e=>{
+   e.preventDefault();
+   const body=new URLSearchParams(new FormData(form));body.set('token',{{token|tojson}});
+   async function post(){
+     const res=await fetch({{url_for('.catalog_status')|tojson}},{method:'POST',body});
+     const data=await res.json();
+     if(!res.ok)throw Error(data.error);
+     return data;
+   }
+   form.inert=true;notice.textContent='Calculando fotos únicas disponibles…';
+   try{
+     const plan=await post();
+     if(!confirm('¿Añadir a la cola '+plan.photos+' fotos únicas de '+plan.folders+' carpetas? Se mantienen las pausas y omisiones.')){
+       notice.textContent='Cancelado. No se añadieron trabajos.';return;
+     }
+     body.set('stamp',plan.stamp);
+     notice.textContent='Preparando trabajos…';
+     location.assign((await post()).link);
+   }catch(error){notice.textContent=error.message;}finally{form.inert=false;}
+ };
+ update();
+})();
+</script>
+{% endblock %}

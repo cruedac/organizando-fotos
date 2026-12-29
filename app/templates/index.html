@@ -3,13 +3,22 @@
 {% block title %}Inicio - Organizador Multimedia{% endblock %}
 
 {% block styles %}
-<link rel="stylesheet" href="{{ url_for('static', filename='css/home.css') }}">
+<link rel="stylesheet" href="{{ url_for('static', filename='css/home.css', v='20261229-inventory') }}">
 {% endblock %}
 
 {% block content %}
 <div class="home mx-auto pb-4">
     <h1 class="h3 mb-4">Organizador Multimedia</h1>
-    <a class="home-feature" href="{{ url_for('photos.explorer_page') }}">
+    <a class="home-feature home-inventory" href="{{ url_for('photos.inventory_dashboard') }}">
+        <div>
+            <h2 class="h3 fw-bold">Inventario multimedia</h2>
+            <p class="mb-4">Actualiza tus carpetas, revisa los archivos registrados y sigue el progreso de los análisis.</p>
+            <span class="home-action">Abrir inventario <i class="bi bi-arrow-right ms-2" aria-hidden="true"></i></span>
+        </div>
+        <i class="bi bi-archive home-folder" aria-hidden="true"></i>
+    </a>
+
+    <a class="home-feature mt-3" href="{{ url_for('photos.explorer_page') }}">
         <div>
             <h2 class="h3 fw-bold">Explorador multimedia</h2>
             <p class="mb-4">Recorre tus carpetas y consulta las fotos y vídeos del inventario.</p>
@@ -18,11 +27,23 @@
         <i class="bi bi-folder2-open home-folder" aria-hidden="true"></i>
     </a>
 
+    <section class="home-feature home-racing mt-3">
+        <div>
+            <h2 class="h3 fw-bold">Catálogo Racing</h2>
+            <p class="mb-4">Explora las fotos por piloto y temporada y revisa las identificaciones pendientes.</p>
+            <div class="d-flex flex-wrap gap-2">
+            {% for key,title in [('catalog','Catálogo de competición'),('statistics','Estadísticas'),('gallery','Ver'),('catalog_status','Estado de catalogación'),('organize','Organizar fotografías')] %}
+            <a class="btn btn-light" href="{{url_for('racing.'~key)}}">{{title}}</a>
+            {% endfor %}</div>
+        </div>
+        <i class="bi bi-speedometer2 home-folder" aria-hidden="true"></i>
+    </section>
+
     <div class="row row-cols-1 row-cols-md-2 g-3 mt-0">
         {% for endpoint, icon, title, description in [
-            ('photos.hub', 'images', 'Centro de Fotos', 'Analiza carpetas y revisa el inventario multimedia.'),
+            ('photos.hub', 'images', 'Centro de Fotos', 'Analiza carpetas y consulta los resúmenes de escaneo.'),
             ('videos.index', 'film', 'Vídeos', 'Consulta el catálogo de vídeos importados de cintas.'),
-            ('main.utilities', 'tools', 'Utilidades', 'Analiza archivos individuales y exporta datos.'),
+            ('main.utilities', 'tools', 'Utilidades', 'Revisa la calidad fotográfica, analiza archivos y exporta datos.'),
             ('maintenance.index', 'gear', 'Mantenimiento', 'Configura los tipos de archivo y administra las tablas.')
         ] %}
         <div class="col">

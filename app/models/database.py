@@ -47,6 +47,11 @@ def init_existing_tables(app):
                 'multimedia_root',
                 'multimedia_folder',
                 'multimedia_discovery_job',
+                'racing_rider',
+                'racing_event',
+                'racing_entry',
+                'racing_rider_photo',
+                'racing_finding',
             ]:
                 # Verificar si ya existe en dynamic_table
                 if not DynamicTable.query.filter_by(name=table_name).first():

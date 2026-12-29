@@ -1,0 +1,82 @@
+{% extends "base.html" %}
+{% block title %}Progreso por subcarpeta · Racing{% endblock %}
+{% block content %}
+<div class="d-flex flex-wrap gap-3 mb-3">
+<a href="{{url_for('.catalog')}}">← Catálogo Racing</a>
+<a href="{{url_for('.analysis')}}">Análisis automático y pausas</a>
+</div>
+<h1 class="h3">Progreso por subcarpeta</h1>
+{% if job %}
+<form class="mb-3">
+<label for="job" class="form-label">Análisis de carpeta</label>
+<select id="job" name="id" class="form-select" onchange="this.form.submit()">
+{% for j in jobs %}<option value="{{j.id}}" {{'selected' if j.id==job.id}}>#{{j.id}} · {{states[j.state]}} · {{j.folder}}</option>{% endfor %}
+</select>
+</form>
+<p class="small mb-1">Omitir se aplica a todos los trabajos del Dot. La foto en curso termina antes de saltar la carpeta. Cada subcarpeta se marca por separado.</p>
+<div id="omit-notice" role="status" class="mb-2"></div>
+<section id="report" data-active="{{1 if job.state in ('queued','running') else 0}}">
+<div class="card p-3 mb-3">
+<div class="d-flex flex-wrap gap-2 justify-content-between">
+<strong>{{'En pausa' if not enabled and job.state in ('queued','running') else states[job.state]}} · {{orders[job.ordering]}}</strong>
+<span>{{job.processed}} de {{job.target}} fotos · {{job.errors}} errores</span>
+</div>
+<progress class="w-100 my-2" max="{{job.target}}" value="{{job.processed}}"></progress>
+{% if current %}<div class="text-break">{{'En análisis' if job.state=='running' else 'Siguiente foto'}} · {{current}}</div>{% endif %}
+{% if job.message %}<div class="text-danger">{{job.message}}</div>{% endif %}
+</div>
+{% if rows %}
+<div class="table-responsive">
+<table class="table align-middle">
+<thead><tr><th>Subcarpeta</th><th>Progreso</th><th>Pendientes</th><th>Pilotos</th><th>Propuestas</th><th>Hallazgos</th><th>Errores</th><th class="text-center">Omitir</th></tr></thead>
+<tbody>
+{% for r in rows %}
+{% set active = current and r.folder == current_folder %}
+<tr class="{{'table-primary' if active}}">
+<td class="text-break">{{r.name}} <span class="badge bg-warning text-dark" data-skipped {% if not r.omitted %}hidden{% endif %}>Omitida</span> {% if active %}<span class="badge bg-primary">{{'En curso' if job.state=='running' else 'Siguiente'}}</span>{% elif r.done==r.total %}<span class="badge bg-secondary">Finalizada</span>{% endif %}</td>
+<td style="min-width:9rem">{{r.done}} / {{r.total}}{% if r.skipped %}<small class="d-block">{{r.skipped}} sin reanalizar por cambio de criterio</small>{% endif %}<progress class="d-block w-100" value="{{r.done}}" max="{{r.total}}"></progress></td>
+<td>{{r.total-r.done}}</td><td>{{r.riders}}</td>
+{% for n in [r.proposals,r.findings,r.errors] %}<td>{{n}}{{'*' if r.legacy}}</td>{% endfor %}
+<td class="text-center"><input type="checkbox" class="form-check-input" data-omit="{{r.folder}}" aria-label="Omitir {{r.name}}" {% if r.omitted %}checked{% endif %}></td>
+</tr>
+{% endfor %}
+</tbody></table></div>
+<p class="small">Cada fila incluye solo las fotos directas de esa carpeta. Pilotos cuenta personas distintas con identificaciones confirmadas o pendientes. Los errores cuentan como intentos procesados.</p>
+{% if rows|selectattr('legacy')|list %}<p>* Las fotos anteriores a la actualización cuentan en el progreso. Sus propuestas, hallazgos y errores solo se registraban en el total del trabajo.</p>{% endif %}
+{% elif job.state in ('queued','running') %}<p>El desglose aparecerá al preparar el primer lote.</p>
+{% else %}<p>Este trabajo no tiene desglose por carpeta.</p>{% endif %}
+</section>
+<small role="status" id="refresh"></small>
+{% else %}<p>Todavía no hay análisis de carpeta.</p>{% endif %}
+{% endblock %}
+{% block scripts %}
+{% include 'photos/_racing_omit.html' %}
+{% if job %}
+<script>
+let reportTimer;
+async function refreshReport(force=false){
+  clearTimeout(reportTimer);
+  const version=omissionVersion;
+  const report=document.getElementById('report');
+  if(!force && report.dataset.active!=='1')return;
+  const notice=document.getElementById('refresh');
+  try {
+    const response=await fetch({{url_for('.folder_progress',id=job.id)|tojson}},{cache:'no-store'});
+    if(!response.ok)throw Error();
+    const page=new DOMParser().parseFromString(await response.text(),'text/html');
+    if(version!==omissionVersion || savingOmissions){
+      reportTimer=setTimeout(refreshReport,1500);return;
+    }
+    const selectedJob=document.getElementById('job');
+    const selectedId=selectedJob.value;
+    report.replaceWith(page.getElementById('report'));
+    selectedJob.replaceChildren(...page.getElementById('job').options);
+    selectedJob.value=selectedId;
+    notice.textContent='Actualizado a las '+new Date().toLocaleTimeString();
+  } catch {notice.textContent='No se pudo actualizar. Reintentando…';}
+  reportTimer=setTimeout(refreshReport,10000);
+}
+reportTimer=setTimeout(refreshReport,10000);
+</script>
+{% endif %}
+{% endblock %}

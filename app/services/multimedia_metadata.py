@@ -419,6 +419,62 @@ def _process_batch(records, root, version, executable, timeout, force, process_o
     return counts, hashes, outcomes, updates
 
 
+
+def extract_indexed_photo(photo, previous):
+    """Extrae una sola imagen indexada sin mantener SQLite abierto durante la lectura."""
+    import hashlib
+    from app.models.multimedia import MultimediaOperationLock
+    from app.services.multimedia_operation_lock import paths_overlap
+    from app.services.duplicate_review import validated_media_path
+
+    def check_busy(path):
+        if any(paths_overlap(path, lock.root_path) for lock in MultimediaOperationLock.query):
+            raise MetadataError('busy')
+
+    def revision(row):
+        return (row.id, row.processed_at, row.status) if row else None
+
+    config = current_app.config
+    executable = Path(config['MULTIMEDIA_EXIFTOOL'])
+    timeout = config['MULTIMEDIA_METADATA_BATCH_TIMEOUT']
+    if not executable.is_absolute() or (os.name == 'nt' and executable.suffix.lower() != '.exe'):
+        raise MetadataError('exiftool_unavailable')
+    if type(timeout) is not int or not 1 <= timeout <= 120:
+        raise MetadataError('invalid_extractor_limits')
+    path = validated_media_path(config, photo)
+    check_busy(str(path))
+    ident, digest = photo.id, photo.sha256
+    expected = (photo.size_bytes, photo.mtime_ns)
+    old = revision(previous)
+    db.session.remove()
+    version = _read_version(executable, timeout, {})
+    tags, error = _extract_paths(executable, [path], timeout, {})[str(path)]
+    if error:
+        raise MetadataError(error)
+    fields, status = _normalize_record(tags)
+    with path.open('rb') as stream:
+        if hashlib.file_digest(stream, 'sha256').hexdigest() != digest:
+            raise MetadataError('changed')
+
+    # Serializar solo la comprobación final y la escritura con los demás trabajos.
+    db.session.execute(db.text('BEGIN IMMEDIATE'))
+    check_busy(str(path))
+    current = MultimediaFile.query.filter_by(id=ident, path=str(path), sha256=digest,
+                                             status='indexed', media_type='image').first()
+    if not current or (current.size_bytes, current.mtime_ns) != expected:
+        raise MetadataError('changed')
+    validated_media_path(config, current)
+    row = MultimediaMetadata.query.filter_by(path=str(path), origin='embedded').first()
+    if revision(row) != old:
+        raise MetadataError('updated')
+    if row is None:
+        row = MultimediaMetadata(path=str(path), origin='embedded')
+    _save(row, current, version, status, sha=digest, fields=fields)
+    db.session.add(row)
+    db.session.commit()
+    return status
+
+
 def extract_metadata(discovery_root_id, discovery_generation, discovery_folder_id, *, force=False,
                      control=None):
     """Process a scope synchronously. Each batch commits only to the same active manifest."""

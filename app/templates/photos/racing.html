@@ -1,0 +1,389 @@
+{% extends "base.html" %}
+{% block title %}Catálogo de competición{% endblock %}
+{% block styles %}
+<style>
+.race-head {background:#132740;color:white;border-left:6px solid #ef603b;border-radius:.65rem}
+.race-num {font-weight:800;color:#b43d1e;font-style:italic}
+.race-image {background:#142135;display:grid;place-items:center;aspect-ratio:3/2;color:#fff}
+.race-image img {width:100%;height:100%;object-fit:contain;min-height:0}
+.race-image>* {grid-area:1/1}
+.race-card {border-radius:.7rem;overflow:hidden}
+#scope-popup{width:min(96vw,1080px);height:90vh;max-height:92dvh;border:0;border-radius:14px;padding:0;background:#f4f7fb}
+#scope-popup::backdrop{background:#061424bf}
+#scope-popup[open]{display:flex;flex-direction:column}
+#scope-popup iframe{width:100%;border:0;flex:1;min-height:0}
+</style>
+{% endblock %}
+{% block content %}
+{% include 'photos/_racing_nav.html' %}
+<header class="race-head p-4 mb-3 d-flex flex-wrap gap-3 justify-content-between align-items-center">
+  <div><h1 class="h3 mb-1">Catálogo de competición</h1>
+    <div>{{ rider.name if rider else 'Todos los pilotos' }} · {{ filters.season or 'Todas las temporadas' }}</div>
+  </div>
+  <div class="d-flex flex-wrap gap-2">
+    <a class="btn btn-outline-light" href="{{url_for('.training')}}">Entrenamiento de dorsales</a>
+    <button id="scope-open" type="button" class="btn btn-outline-light" aria-haspopup="dialog" aria-controls="scope-popup">Competiciones y carpetas</button>
+    <a class="btn btn-light" href="#propuesta"  onclick="document.getElementById('propuesta').open=true">Examinar carpeta o identificar</a>
+  </div>
+</header>
+<dialog id="scope-popup" aria-label="Competiciones y carpetas">
+  <form method="dialog" class="d-flex align-items-center justify-content-between p-2 px-3 bg-light">
+    <a href="{{ url_for('.racing_scope') }}" target="_blank" rel="noopener">Abrir en otra pestaña ↗</a>
+    <button class="btn btn-sm btn-dark" autofocus>Cerrar ×</button>
+  </form>
+  <iframe title="Alcance del análisis de competición"></iframe>
+</dialog>
+{% for kind, text in get_flashed_messages(with_categories=true) %}
+  <div role="status" class="alert alert-{{ kind }}">{{ text }}</div>
+{% endfor %}
+<a class="btn btn-outline-primary btn-sm my-2" href="{{url_for('.folder_progress')}}">Progreso por subcarpeta</a>
+<a class="btn btn-outline-primary btn-sm my-2" href="{{url_for('.coverage')}}">Auditoría de cobertura</a>
+{% if filters.event_id %}<a class="btn btn-sm btn-outline-secondary" href="{{url_for('.documents')}}">Volver a Documentación oficial</a>{% endif %}
+<details id="propuesta" class="card p-3 mb-3" {% if failed %}open{% endif %}>
+  <summary class="fw-bold">Análisis de carpeta · Nueva identificación manual</summary>
+  <p class="mt-2">Con «Todas», al elegir una ruta el Dot analizará automáticamente las fotos indexadas con SHA-256 de esa carpeta y sus subcarpetas, incluidas las ya analizadas. Para identificar una sola foto, elige primero una categoría concreta.</p>
+  <div id="folder-progress" role="status" class="text-break"></div>
+  <a href="{{url_for('.analysis')}}">Análisis automático y pausas</a>
+  <form method="post" class="row g-2">
+    <input type="hidden" name="token" value="{{ token }}">
+    <div class="col-12">
+      <label class="d-block mb-2">Categoría
+        <select class="form-select" id="manual-category" name="category" required>
+          <option value="Todas">Todas</option>
+          {% for category in manual_categories %}
+          <option value="{{category}}" {% if request.form.get('category') == category %}selected{% endif %}>{{category}}</option>
+          {% endfor %}
+          <option value="__new__" {{'selected' if request.form.get('category')=='__new__'}}>Otra categoría…</option>
+        </select>
+        <input hidden disabled class="form-control mt-1" aria-label="Nueva categoría" name="custom_category" placeholder="Nueva categoría" value="{{request.form.get('custom_category','')}}" maxlength="100">
+      </label>
+      <div id="order-options" class="mb-3">
+        <label for="folder-order" class="form-label">Orden de análisis</label>
+        <select id="folder-order" class="form-select">
+        {% for key, title in folder_orders.items() %}<option value="{{key}}">{{title}}</option>{% endfor %}
+        </select>
+        <small>Elige el orden antes de seleccionar la ruta. Por defecto se termina cada carpeta antes de pasar a la siguiente. Las capturas sin fecha o sin campeonato reconocido van al final de su respectivo orden.</small>
+      </div>
+      <label class="form-label mb-1" for="manual-folder">Ruta a Examinar</label>
+      <div class="row g-2">
+        <div class="col-md-4"><input class="form-control" id="manual-search" type="search" aria-label="Buscar carpetas" placeholder="Buscar carpeta o temporada…" disabled></div>
+        <div class="col-md-8"><select class="form-select" id="manual-folder" name="folder" required disabled>
+          <option value="">Cargando rutas…</option>
+        </select></div>
+      </div>
+      <small id="manual-info" role="status" class="d-block mt-1"></small>
+      <button type="button" class="btn btn-sm btn-outline-secondary" id="manual-retry" hidden>Volver a cargar</button>
+    </div>
+    <fieldset id="manual-fields" class="row g-2" hidden disabled>
+      <label class="mt-2 w-100">Fotografía
+        <select class="form-select" name="path" id="manual-photo" required disabled>
+          <option value="">Selecciona primero una carpeta</option>
+        </select>
+      </label>
+    {% for key, label, default in [
+      ('name','Nombre completo del piloto',rider.name if rider else ''),
+      ('year','Temporada',filters.season or ''), ('number','Dorsal',''),
+      ('event','Gran premio o prueba',''), ('circuit','Circuito',''), ('team','Equipo',''),
+      ('manufacturer','Fabricante',''), ('evidence','Indicios para la revisión','')] %}
+      <label class="{{ 'col-12' if key in ['path','evidence'] else 'col-sm-6 col-lg-3' }}">
+        {{ label }}{% if loop.index > 5 %} (opcional){% endif %}
+        <input class="form-control" name="{{ key }}" value="{{ request.form.get(key, default) }}"
+          {% if loop.index <= 5 %}required{% endif %}
+          {% if key == 'number' %}type="number" min="0" max="999"{% elif key == 'year' %}type="number" min="1900" max="9999"{% endif %}>
+      </label>
+    {% endfor %}
+    <div><button name="action" value="propose" disabled class="btn btn-primary">Enviar a revisión</button></div>
+    </fieldset>
+  </form>
+</details>
+<form class="d-flex flex-wrap gap-2 align-items-center mb-3">
+  <input type="hidden" name="tab" value="{{ tab }}">
+  {% if rider %}<input type="hidden" name="rider" value="{{ rider.id }}">{% endif %}
+  <label for="season">Temporada</label>
+  <select id="season" name="season" class="form-select w-auto">
+    <option value="">Todas</option>
+    {% for year in years %}<option {% if year[0] == filters.season %}selected{% endif %}>{{ year[0] }}</option>{% endfor %}
+  </select>
+  <button class="btn btn-outline-primary">Filtrar</button>
+  {% if rider %}<a href="{{ url_for('.catalog', season=filters.season) }}">Ver todos los pilotos</a>{% endif %}
+</form>
+<nav class="nav nav-pills mb-3" aria-label="Secciones del catálogo">
+  <a class="nav-link" href="{{ url_for('.analysis') }}">Análisis automático</a>
+  <a class="nav-link" href="{{ url_for('.findings') }}">Hallazgos de competición</a>
+  <a class="nav-link" href="{{ url_for('.documents') }}">Documentación oficial</a>
+<a class="btn btn-sm {{'btn-warning' if alerts else 'btn-outline-secondary'}} align-self-center" href="{{url_for('.date_conflicts')}}">Conflictos de fechas ({{alerts|length}})</a>
+  <a class="nav-link" href="{{ url_for('.unidentified', season=filters.season) }}">Sin identificar ({{unknown_count}})</a>
+{% for key, label in tabs.items() %}
+  <a class="nav-link {{ 'active' if tab == key }}" href="{{ url_for('.catalog', tab=key, **filters) }}">
+    {{ label }} {% if key != 'riders' %}(<span data-count="{{ key }}">{{ counts.get(key, 0) }}</span>){% endif %}
+  </a>
+{% endfor %}
+  <a class="nav-link" href="{{ url_for('.findings', kind='finding', status='pending', season=filters.season) }}">
+    Otros hallazgos pendientes{% if rider %} (global){% endif %} (<span data-count="findings">{{ counts.findings }}</span>)
+  </a>
+</nav>
+<div id="catalog-change" class="alert alert-info" role="status" hidden>
+  Hay cambios en el catálogo. <a href="{{ url_for('.catalog',tab=tab,**filters) }}">Actualizar la lista</a>
+</div>
+{% if tab == 'pending' %}<p class="small text-muted">Las identificaciones más recientes aparecen primero.</p>{% endif %}
+<div class="row g-3 mb-4">
+{% include 'photos/_reassign_toolbar.html' %}
+{% for row in rows %}
+  {% set person = row[0] %}
+  <div class="col-md-6 col-xl-4">
+    <article class="card race-card h-100 shadow-sm">
+    {% if tab == 'riders' %}
+      <div class="card-body">
+        <h2 class="h5">{{ person.name }}</h2>
+        {% for entry, event in history[person.id] %}
+          <div class="border-top py-2">
+            <strong class="race-num">#{{ entry.number }}</strong> · {{ event.season }} · {{ event.category }}
+            <div>{{ event.name }} · {{ event.circuit }}</div>
+            <small class="text-muted">{{ [entry.team, entry.manufacturer]|select|join(' · ') }}</small>
+          </div>
+        {% endfor %}
+      </div>
+      <footer class="p-3 pt-0">
+        {% for key, count in [('confirmed',row[1]),('pending',row[2])] %}
+        <a class="btn btn-sm btn-outline-primary" href="{{ url_for('.catalog', tab=key, rider=person.id, season=filters.season) }}">{{ tabs[key] }} ({{ count }})</a>
+        {% endfor %}
+      </footer>
+    {% else %}
+      {% set person, entry, event, link, photo = row %}
+      {% if reassign %}
+        <label class="d-flex gap-2 p-2 align-items-center" style="cursor:pointer">
+          <input form="bulk" class="form-check-input m-0 fs-5" type="checkbox" name="selected"
+                 aria-label="Seleccionar {{ person.name }} · {{ photo.filename if photo else link.sha256 }}"
+                 {% if photo %}data-year="{{contexts[link.sha256].year}}" data-category="{{contexts[link.sha256].category}}"{% endif %}
+                 data-driver="{{person.name}}" value="{{ entry.id }}:{{ link.sha256 }}"> Seleccionar
+        </label>
+      {% endif %}
+      {% if photo %}
+        <a class="race-image position-relative" target="_blank" rel="noopener" title="Abrir a resolución completa" href="{{ url_for('.original', digest=link.sha256) }}">
+          <span class="badge bg-dark position-absolute bottom-0 end-0 m-2">Ampliar ↗</span>
+          <span hidden>Abrir foto a resolución completa</span>
+          <img loading="lazy" src="{{ url_for('photos.get_duplicate_thumbnail', file_id=photo.id, digest=link.sha256) }}"
+               alt="{{ photo.filename }}" onerror="this.hidden=true;this.previousElementSibling.hidden=false">
+        </a>
+      {% else %}<div class="race-image">Foto fuera del inventario</div>{% endif %}
+      <div class="card-body">
+        {% if photo and tab=='confirmed' %}<a class="btn btn-sm btn-outline-primary mb-2" href="{{url_for('.training',digest=photo.sha256,entry=entry.id)}}" target="_blank" rel="noopener">Marcar dorsal</a>{% endif %}
+        {% if photo %}<button type="button" class="btn btn-sm btn-outline-primary mb-2" data-dorsal="{{url_for('.analyze_dorsal',file_id=photo.id,digest=photo.sha256)}}">Analizar dorsal</button>{% endif %}
+        {% if photo and photo.id in alerts %}
+        <a class="btn btn-sm btn-warning mb-2" href="{{url_for('.date_conflicts',folder=photo.folder_path)}}">Revisar fecha · Temporada {{alerts[photo.id].season}} · {{alerts[photo.id].date or 'Alerta del Dot'}}</a>
+      {% endif %}
+      <h2 class="h5"><span class="race-num">#{{ entry.number }}</span>
+          <a href="{{ url_for('.catalog', rider=person.id, season=filters.season) }}">{{ person.name }}</a></h2>
+        <div>{{ event.season }} · {{ event.category }} · {{ event.name }}</div>
+        <div>{{ event.circuit }}</div>
+        <div>{{ [entry.team,entry.manufacturer]|select|join(' · ') }}</div>
+        <details class="small text-muted text-break my-2"><summary>{{ photo.filename if photo else 'SHA-256' }}</summary>{{ photo.path if photo else link.sha256 }}</details>
+        {% if link.confidence is not none %}<strong>Confianza {{ (100 * link.confidence)|round|int }} %</strong>{% endif %}
+        {% if link.status == 'pending' and link.evidence and
+              ('Dorsal leído en ' in link.evidence or link.evidence.startswith('Similitud visual local con ')) %}
+        <p class="alert alert-warning py-2 mb-2">Revisar el original · La propuesta anterior usó otra foto. El dorsal requiere comprobación en esta imagen.</p>
+        {% endif %}
+        <p class="mb-0 text-break">{{ link.evidence or 'Sin indicios registrados' }}</p>
+        {% for source, ident in sources.items() if source in (link.evidence or '').split() %}
+          <a href="{{ url_for('.documents') }}#doc-{{ ident }}">Consultar fuente sin conexión</a>
+        {% endfor %}
+      </div>
+      <form method="post" class="p-3 pt-0">
+        <input type="hidden" name="token" value="{{ token }}">
+        <input type="hidden" name="entry" value="{{ entry.id }}">
+        <input type="hidden" name="digest" value="{{ link.sha256 }}">
+        {% if tab == 'pending' %}
+          <button name="action" value="confirmed" class="btn btn-success">Confirmar</button>
+          {% if photo %}<button type="button" class="btn btn-outline-primary" data-reassign>Reasignar</button>{% endif %}
+          <button name="action" value="rejected" class="btn btn-outline-danger">Rechazar</button>
+        {% else %}
+          {% if reassign and photo %}<button type="button" class="btn btn-outline-primary" data-reassign>Reasignar</button>{% endif %}
+          <button name="action" value="pending" class="btn btn-outline-secondary">Volver a revisar</button>
+        {% endif %}
+      </form>
+    {% endif %}
+    </article>
+  </div>
+{% else %}
+  <div class="col-12"><div class="bg-light text-center p-5 rounded">
+    <h2 class="h5">{{ {'riders':'No hay pilotos en esta selección', 'confirmed':'Sin fotografías confirmadas', 'rejected':'Sin identificaciones rechazadas', 'pending':'No hay identificaciones pendientes'}[tab] }}</h2>
+    {% if tab in ['riders','confirmed'] %}Propón una identificación y confírmala en Pendientes para verla en Fotografías.{% endif %}
+  </div></div>
+{% endfor %}
+</div>
+{% if pages > 1 %}
+<nav class="d-flex justify-content-center gap-3 mb-4">
+  {% if page > 1 %}<a href="{{ url_for('.catalog', tab=tab, page=page-1, **filters) }}">Anterior</a>{% endif %}
+  {{ page }} / {{ pages }}
+  {% if page < pages %}<a href="{{ url_for('.catalog', tab=tab, page=page+1, **filters) }}">Siguiente</a>{% endif %}
+</nav>
+{% endif %}
+{% include 'photos/_reassign_form.html' %}
+{% endblock %}
+
+{% block scripts %}
+{% include 'photos/_dorsal.html' %}
+<script>
+(() => {
+  const proposal = document.getElementById('propuesta');
+  const folder = document.getElementById('manual-folder');
+  const search = document.getElementById('manual-search');
+  const photo = document.getElementById('manual-photo');
+  const category = document.getElementById('manual-category');
+  const custom = proposal.querySelector('[name="custom_category"]');
+  const submit = proposal.querySelector('[value="propose"]');
+  const info = document.getElementById('manual-info');
+  const retry = document.getElementById('manual-retry');
+  const endpoint = {{ url_for('.manual_options')|tojson }};
+  const saved = {{ [request.form.get('folder',''), request.form.get('path',''), request.form.get('category','Todas')]|tojson }};
+  let folders = [], started = false, generation = 0;
+  function customCategory(){
+    manual.disabled = manual.hidden = category.value === 'Todas';
+    document.getElementById('order-options').hidden = !manual.disabled;
+    custom.hidden = custom.disabled = category.value !== '__new__';
+    custom.required = !custom.disabled;
+  }
+  const manual = document.getElementById('manual-fields');
+  const progress = document.getElementById('folder-progress');
+  const jobsUrl = {{url_for('.folder_analysis')|tojson}};
+  let poll, version = 0;
+  async function track(start=false,id=''){
+    const ticket = ++version;
+    clearTimeout(poll);
+    if(start){
+      document.getElementById('folder-order').disabled = folder.disabled = search.disabled = category.disabled = true;
+      progress.textContent = 'Contando fotografías de la carpeta y sus subcarpetas…';
+    }
+    try {
+      const options = start ? {method:'POST',body:new URLSearchParams({
+        token:proposal.querySelector('[name=token]').value,folder:folder.value,category:'Todas',
+        ordering:document.getElementById('folder-order').value
+      })} : {cache:'no-store'};
+      const response = await fetch(jobsUrl+(id?'?id='+id:''),options);
+      const data = await response.json();
+      if(ticket!==version)return;
+      if(!response.ok){progress.textContent=data.error || 'No se pudo iniciar el análisis.';return;}
+      const job=data.job;
+      if(!job)return;
+      const active=['queued','running'].includes(job.state);
+      const states={queued:'En cola',running:'Analizando',completed:'Finalizado',omitted:'Con carpetas omitidas',failed:'Error'};
+      const state=active && !data.enabled?'En pausa. Reanuda el Dot en Análisis automático':states[job.state];
+      progress.textContent=job.folder+' · '+state+' · '+job.processed+' de '+job.target+
+        ' fotos · '+job.proposals+' propuestas · '+job.findings+' hallazgos · '+job.errors+' errores '+job.message;
+      if(active)poll=setTimeout(()=>track(false,job.id),5000);
+    } catch {
+      progress.textContent='No se pudo consultar la cola. Comprueba el estado antes de repetir la selección.';
+    } finally {
+      if(start)document.getElementById('folder-order').disabled = folder.disabled = search.disabled = category.disabled = false;
+    }
+  }
+  function choose(){
+    customCategory();
+    if(!manual.disabled)return loadPhotos();
+    resetPhotos('');
+    info.textContent='';
+    if(folder.value)track(true);
+  }
+  proposal.querySelector('form').addEventListener('submit',e=>{if(manual.disabled)e.preventDefault();});
+  category.addEventListener('change',choose);
+  customCategory();
+  function resetPhotos(message){
+    generation++;
+    photo.replaceChildren(new Option(message,''));
+    photo.disabled = submit.disabled = true;
+    retry.hidden = true;
+  }
+  function filterFolders(){
+    const term = search.value.toLowerCase().trim();
+    const matches = folders.filter(path => path.toLowerCase().includes(term));
+    folder.replaceChildren(new Option('Selecciona una carpeta',''), ...matches.map(p=>new Option(p,p)));
+    resetPhotos('Selecciona primero una carpeta');
+    info.textContent = matches.length+' carpetas disponibles';
+  }
+  async function getOptions(url){
+    const res = await fetch(url,{cache:'no-store'});
+    if(!res.ok) throw new Error();
+    return res.json();
+  }
+  async function loadPhotos(previous=''){
+    resetPhotos('Selecciona primero una carpeta');
+    info.textContent = '';
+    if(!folder.value)return;
+    const ticket = generation;
+    info.textContent = 'Buscando fotografías…';
+    try {
+      const url = new URL(endpoint,location.href);
+      url.searchParams.set('folder',folder.value);
+      const data = await getOptions(url);
+      if(ticket!==generation)return;
+      photo.replaceChildren(new Option('Selecciona una fotografía',''));
+      for(const row of data.photos)photo.add(new Option(row.filename,row.path));
+      photo.disabled = !data.photos.length;
+      photo.value = previous;
+      if(!photo.value)photo.selectedIndex=0;
+      submit.disabled = !photo.value;
+      info.textContent = data.photos.length ? data.photos.length+' fotos con SHA-256 en esta carpeta' : 'No hay fotos con SHA-256 en esta carpeta.';
+    } catch {
+      if(ticket===generation){info.textContent='No se pudieron cargar las fotos.';retry.hidden=false}
+    }
+  }
+  async function loadFolders(){
+    if(started || !proposal.open)return;
+    started = true;
+    retry.hidden = true;
+    info.textContent = 'Consultando el inventario…';
+    try {
+      const data = await getOptions(endpoint);
+      folders = data.folders;
+      track();
+      folder.disabled = search.disabled = false;
+      for(const label of data.categories){
+        if(!Array.from(category.options).some(o=>o.value.toLowerCase()===label.toLowerCase()))
+          category.add(new Option(label,label),category.lastElementChild);
+      }
+      category.value = saved[2];
+      if(!category.value)category.selectedIndex=0;
+      customCategory();
+      filterFolders();
+      if(saved[0] && folders.includes(saved[0])){
+        folder.value = saved[0];
+        if(!manual.disabled)await loadPhotos(saved[1]);
+      }
+    } catch {
+      started=false;info.textContent='No se pudieron cargar las carpetas.';retry.hidden=false;
+    }
+  }
+  proposal.addEventListener('toggle',loadFolders);
+  search.addEventListener('input',filterFolders);
+  folder.addEventListener('change',choose);
+  photo.addEventListener('change',()=>{submit.disabled=!photo.value});
+  retry.addEventListener('click',()=>started?loadPhotos():loadFolders());
+  loadFolders();
+  const popup = document.getElementById('scope-popup');
+  document.getElementById('scope-open').addEventListener('click', () => {
+    popup.querySelector('iframe').src = popup.querySelector('a').href;
+    popup.showModal();
+  });
+  popup.addEventListener('close', () => popup.querySelector('iframe').removeAttribute('src'));
+{% include 'photos/_reassign.js' %}
+  const url = {{ url_for('.catalog_counts', **filters)|tojson }};
+  async function updateCounts() {
+    if (document.hidden) return;
+    try {
+      const response = await fetch(url, {cache: 'no-store'});
+      if (!response.ok) return;
+      const counts = await response.json();
+      document.querySelectorAll('[data-count]').forEach(node => {
+        const value = String(counts[node.dataset.count] || 0);
+        if (node.textContent !== value) {
+          node.textContent = value;
+          document.getElementById('catalog-change').hidden = false;
+        }
+      });
+    } catch { /* Reintentar en la siguiente actualización. */ }
+  }
+  setInterval(updateCounts, 15000);
+  document.addEventListener('visibilitychange', updateCounts);
+})();
+</script>
+{% endblock %}

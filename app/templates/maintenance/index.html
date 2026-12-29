@@ -270,6 +270,17 @@
                         <input type="text" class="form-control" id="backupTarget" name="target_path" value="{{ backup_suggestion }}" required>
                         <div class="form-text">Puedes cambiar el nombre o la ubicación antes de crear la copia.</div>
                     </div>
+                    <div id="backupProgress" hidden>
+                        <div class="progress mb-2">
+                            <div class="progress-bar progress-bar-striped" role="progressbar"
+                                 aria-label="Progreso de la copia" aria-valuemin="0" aria-valuemax="100"
+                                 aria-valuenow="0" style="width:0%"></div>
+                        </div>
+                        <div class="d-flex align-items-center gap-2">
+                            <span class="spinner-border spinner-border-sm flex-shrink-0" aria-hidden="true"></span>
+                            <span role="status" class="small text-break"></span>
+                        </div>
+                    </div>
                 </div>
                 <div class="modal-footer">
                     <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">Cancelar</button>
@@ -356,6 +367,7 @@
 
 {% block scripts %}
 {{ super() }}
+<script defer src="{{ url_for('static', filename='js/manual_backup.js') }}"></script>
 <script>
 document.addEventListener('DOMContentLoaded', function () {
     const trigger = document.getElementById('openBackupModal');

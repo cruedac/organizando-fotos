@@ -1,7 +1,8 @@
-(async () => {
-    const cells = document.querySelectorAll('[data-scan-id]');
+async function refreshScanInventory(id = null) {
+    const cells = document.querySelectorAll(id ? '[data-scan-id="' + id + '"]' : '[data-scan-id]');
     if (!cells.length) return;
-    const url = document.querySelector('[data-scan-inventory]').dataset.scanInventory;
+    const url = new URL(document.querySelector('[data-scan-inventory]').dataset.scanInventory, location.href);
+    if (id) url.searchParams.set('only_id', id);
     const number = new Intl.NumberFormat('es-ES');
     let rows;
     try {
@@ -9,10 +10,13 @@
         if (!response.ok) throw new Error();
         rows = await response.json();
     } catch {
-        for (const cell of cells) cell.textContent = 'Inventario no disponible';
+        if (id) throw new Error('No se pudo consultar el inventario.');
+        for (const cell of cells) if (!cell.dataset.refreshed) cell.textContent = 'Inventario no disponible';
         return;
     }
     for (const cell of cells) {
+        if (id) cell.dataset.refreshed = 'true';
+        else if (cell.dataset.refreshed) continue;
         const row = rows[cell.dataset.scanId];
         if (!row) {
             cell.textContent = 'Sin inventariar';
@@ -41,4 +45,6 @@
         }
         cell.append(badges);
     }
-})();
+    return rows[id];
+}
+refreshScanInventory();

@@ -115,7 +115,11 @@ def scan_inventory():
 
     summary_id = _integer('summary_id')
     if summary_id is None:
-        paths = db.session.query(PhotoScanSummary.id, PhotoScanSummary.path).all()
+        query = db.session.query(PhotoScanSummary.id, PhotoScanSummary.path)
+        only_id = _integer('only_id')
+        if only_id is not None:
+            query = query.filter(PhotoScanSummary.id == only_id)
+        paths = query.all()
     else:
         paths = db.session.query(PhotoScan.id, PhotoScan.path).filter_by(photos_scan_summary=summary_id).all()
     return jsonify(explorer.scan_inventory(dict(paths), descendants=summary_id is None))

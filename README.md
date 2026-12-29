@@ -1,8 +1,20 @@
-# Organizando Fotos
+# Organizando Fotos · 1.0.0
+
+[Notas de la primera versión estable](CHANGELOG.md) · [Guía de uso](GUIA_USUARIO.md) · [Estado técnico](ESTADO_PROYECTO.md)
 
 Aplicación web en Flask para descubrir, indexar y consultar archivos multimedia. Usa SQLite mediante SQLAlchemy y una interfaz responsive basada en Jinja2, Bootstrap 5 y JavaScript.
 
-Los originales son de solo lectura: la aplicación no elimina, mueve ni modifica archivos multimedia.
+Pensada para uso local en Windows. Los análisis leen los originales. **Organizar fotografías** puede mover archivos y **Duplicados exactos** permite borrar copias definitivamente tras una confirmación explícita. Conserva una copia independiente de tus fotografías.
+
+## Navegación de la versión 1.0.0
+
+- **Inventario multimedia** abre el panel de trabajos desde Inicio o la barra principal.
+- **Fotos** reúne el explorador, el análisis de carpetas, los resúmenes y la revisión de duplicados.
+- **Racing** permite catalogar, revisar propuestas, consultar documentación y estadísticas por temporada y organizar fotos. El Dot admite lotes, pausas, omisiones, auditoría de cobertura y reanálisis de categorías mezcladas. El reconocimiento local puede consultar clasificaciones públicas. Revisa las propuestas antes de confirmarlas.
+- **Utilidades** incluye Calidad fotográfica, con análisis general y de competición.
+- **Mantenimiento** crea una copia manual SQLite con progreso y conserva el destino anterior hasta publicar el nuevo archivo.
+
+**Antes de actualizar el código**, copia los datos de `data/` e `imports/` fuera del repositorio. Las versiones antiguas incluían archivos que Git puede retirar al actualizar. Para preparar la copia, detén los trabajos y cierra la aplicación. Guarda una copia de la base principal, del estado del Dot y de los modelos locales antes de instalar las dependencias y arrancar la nueva versión. Consulta [las notas de actualización](CHANGELOG.md).
 
 ## Funcionalidades
 
@@ -115,7 +127,7 @@ flowchart TD
 ## Requisitos
 
 - Windows recomendado.
-- Python 3.10 o posterior.
+- Python 3.12 recomendado para reproducir el entorno de validación.
 - SQLite 3.35 o posterior para operaciones de migración compatibles.
 - ExifTool opcional para extracción avanzada de metadatos.
 
@@ -184,7 +196,7 @@ El arranque crea o actualiza la estructura SQLite, aplica las migraciones aditiv
 
 ### Gestionar el inventario persistente
 
-1. Abrir **Fotos → Inventario multimedia**.
+1. Abrir **Inventario multimedia**.
 2. Registrar una raíz o elegir una ya registrada.
 3. Ejecutar el descubrimiento y revisar el ámbito.
 4. Iniciar SHA-256, extracción de metadatos o análisis visual según necesidad.
@@ -224,7 +236,8 @@ Blueprints principales:
 | Blueprint | Responsabilidad |
 |---|---|
 | `main` | Inicio, utilidades y análisis general. |
-| `photos` | Escaneos, inventario, metadatos, explorador y duplicados. |
+| `photos` | Escaneos, inventario, metadatos, explorador, calidad y duplicados. |
+| `racing` | Catálogo de competición, resultados, entrenamiento, auditoría y organización. |
 | `multimedia_explorer` | Consulta JSON de carpetas y archivos. |
 | `videos` | Catálogo legacy y gestión de películas. |
 | `maintenance` | Estadísticas, backups, tablas e importaciones. |

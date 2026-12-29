@@ -280,7 +280,94 @@ document.addEventListener('DOMContentLoaded', function () {
     let saving = false;
     let requestId = 0;
 
+    const del = name => document.getElementById('delete' + name);
+    const dialog = del('Dialog');
+    let deleteUrl, token, firstId;
+    function submitStep(step) {
+        return requestJson(deleteUrl, {
+            method: 'POST', headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify({step, token, word: del('Word').value})
+        });
+    }
+    del('Copies').onclick = async () => {
+        deleteUrl = filteredUrl.replace('?', '/delete?');
+        del('Word').value = '';
+        del('Result').textContent = 'Comprobando candidatas…';
+        del('Copies').disabled = true;
+        try {
+            const result = await submitStep('preview');
+            token = result.token;
+            const files = result.files;
+            firstId = files[0].id;
+            const folders = new Set(files.map(file => file.folder));
+            del('Title').textContent = 'Primer aviso · Todas las páginas filtradas';
+            del('Warning').textContent = 'Se eliminarán definitivamente del disco y del inventario ' +
+                files.length + ' archivos (' + formatBytes(files.reduce((n, f) => n + f.size, 0)) +
+                '). No pasarán por la papelera.';
+            del('Folders').textContent = folders.size === 1 ? files[0].folder :
+                'Atención, se eliminarán archivos de ' + folders.size + ' carpetas distintas.';
+            del('Open').hidden = folders.size !== 1;
+            del('Paths').replaceChildren(...files.map(file => {
+                const li = document.createElement('li');
+                li.textContent = file.path;
+                return li;
+            }));
+            del('Label').hidden = true;
+            del('Next').textContent = 'Continuar';
+            del('Next').disabled = false;
+            del('Feedback').textContent = '';
+            del('Result').textContent = '';
+            dialog.showModal();
+        } catch (error) {
+            del('Result').textContent = error.message;
+        } finally {
+            updateApply();
+        }
+    };
+    del('Open').onclick = async () => {
+        try {
+            await requestJson(groupsUrl + '/' + firstId + '/open-folder', {
+                method: 'POST', headers: {'Content-Type': 'application/json'}, body: '{}'
+            });
+        } catch (error) {
+            del('Feedback').textContent = error.message;
+        }
+    };
+    del('Cancel').onclick = () => dialog.close();
+    dialog.oncancel = event => { if (saving) event.preventDefault(); };
+    del('Word').oninput = () => { del('Next').disabled = saving || del('Word').value !== 'eliminar'; };
+    del('Next').onclick = async () => {
+        const first = del('Label').hidden;
+        saving = true;
+        del('Next').disabled = del('Cancel').disabled = del('Word').disabled = true;
+        del('Feedback').textContent = first ? 'Verificando…' : 'Verificando y eliminando copias…';
+        try {
+            const result = await submitStep(first ? 'warn' : 'delete');
+            if (first) {
+                token = result.token;
+                del('Title').textContent = 'Segundo aviso · Acción irreversible';
+                del('Warning').textContent += ' Comprueba las rutas antes de confirmar.';
+                del('Label').hidden = false;
+                del('Next').textContent = 'Eliminar definitivamente';
+                del('Feedback').textContent = '';
+            } else {
+                dialog.close();
+                del('Result').textContent = 'Archivos eliminados del disco y del inventario: ' + result.deleted +
+                    (result.stopped ? '. Operación detenida en ' + result.stopped + '. ' + result.reason : '');
+                await loadGroups();
+            }
+        } catch (error) {
+            del('Feedback').textContent = error.message + ' Cierra este aviso y revisa la selección.';
+        } finally {
+            saving = false;
+            del('Cancel').disabled = del('Word').disabled = false;
+            if (dialog.open) del('Word').focus();
+            updateApply();
+        }
+    };
+
     function updateApply() {
+        del('Copies').disabled = saving || !filteredUrl || !groupCount;
         if (apply) apply.disabled = saving || !target.value || !filteredUrl || !groupCount;
     }
 
